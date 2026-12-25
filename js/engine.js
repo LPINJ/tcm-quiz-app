@@ -27,10 +27,11 @@ export function getSubjectHierarchy(activeQuestions) {
   for (const q of activeQuestions) {
     const { group, unit, full } = parseSubject(q.subject);
     if (!groups.has(group)) {
-      groups.set(group, { group, count: 0, units: new Map() });
+      groups.set(group, { group, count: 0, allSubjects: new Set(), units: new Map() });
     }
     const gEntry = groups.get(group);
     gEntry.count += 1;
+    gEntry.allSubjects.add(full);
     if (unit) {
       gEntry.units.set(full, {
         full,
@@ -42,7 +43,8 @@ export function getSubjectHierarchy(activeQuestions) {
   return Array.from(groups.values()).map((g) => ({
     group: g.group,
     count: g.count,
-    units: Array.from(g.units.values())
+    allSubjects: Array.from(g.allSubjects).sort(),
+    units: Array.from(g.units.values()).sort((a, b) => a.unit.localeCompare(b.unit, 'zh-Hant'))
   }));
 }
 
@@ -59,10 +61,12 @@ export function isMistakeQuestion(progress) {
 export function filterQuestions(activeQuestions, progressMap, filters) {
   const {
     scope = 'unmastered',
-    subjectGroup = 'all',
-    subjectFull = 'all',
-    type = 'all'
+    selectedSubjects = [],
+    selectedTypes = []
   } = filters || {};
+
+  const subjectSet = selectedSubjects.length > 0 ? new Set(selectedSubjects) : null;
+  const typeSet = selectedTypes.length > 0 ? new Set(selectedTypes) : null;
 
   return activeQuestions.filter((q) => {
     const p = progressMap[q.id] || createEmptyProgress(q.id);
@@ -70,13 +74,8 @@ export function filterQuestions(activeQuestions, progressMap, filters) {
     if (scope === 'unmastered' && p.status === 'mastered') return false;
     if (scope === 'mistakes' && !isMistakeQuestion(p)) return false;
 
-    if (subjectFull !== 'all') {
-      if (q.subject !== subjectFull) return false;
-    } else if (subjectGroup !== 'all') {
-      if (parseSubject(q.subject).group !== subjectGroup) return false;
-    }
-
-    if (type !== 'all' && q.type !== type) return false;
+    if (subjectSet && !subjectSet.has(q.subject)) return false;
+    if (typeSet && !typeSet.has(q.type)) return false;
 
     return true;
   });

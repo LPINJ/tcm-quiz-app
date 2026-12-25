@@ -7,6 +7,7 @@ import {
   checkMcqAnswer,
   computeOverallStats,
   filterQuestions,
+  getSubjectHierarchy,
   isMistakeQuestion,
   requeueInSession,
   shuffleMatchRightOrder
@@ -31,14 +32,14 @@ const state = {
   tab: 'home', // 'home' | 'quiz' | 'mistakes' | 'bank' | 'settings'
   homeFilters: {
     scope: 'unmastered',
-    subjectGroup: 'all',
-    subjectFull: 'all',
-    type: 'all',
+    selectedSubjects: [],
+    showAllUnits: false,
+    selectedTypes: [],
     limit: 20
   },
   session: null,
   mistakeState: {
-    subject: 'all',
+    selectedSubjects: [],
     expandedIds: new Set()
   },
   bankState: {
@@ -339,8 +340,58 @@ mainEl.addEventListener('click', async (e) => {
     const key = target.dataset.key;
     const val = key === 'limit' ? Number(target.dataset.val) : target.dataset.val;
     state.homeFilters[key] = val;
-    if (key === 'subjectGroup') {
-      state.homeFilters.subjectFull = 'all';
+    render();
+    return;
+  }
+
+  if (action === 'clear-subject-filter') {
+    state.homeFilters.selectedSubjects = [];
+    render();
+    return;
+  }
+
+  if (action === 'toggle-show-all-units') {
+    state.homeFilters.showAllUnits = !state.homeFilters.showAllUnits;
+    render();
+    return;
+  }
+
+  if (action === 'toggle-subject-group') {
+    const groupName = target.dataset.val;
+    const hierarchy = getSubjectHierarchy(store.getActiveQuestions());
+    const grp = hierarchy.find((g) => g.group === groupName);
+    if (!grp) return;
+    const set = new Set(state.homeFilters.selectedSubjects);
+    const allSelected = grp.allSubjects.every((s) => set.has(s));
+    if (allSelected) {
+      grp.allSubjects.forEach((s) => set.delete(s));
+    } else {
+      grp.allSubjects.forEach((s) => set.add(s));
+    }
+    state.homeFilters.selectedSubjects = Array.from(set);
+    render();
+    return;
+  }
+
+  if (action === 'toggle-subject-unit') {
+    const full = target.dataset.val;
+    const set = new Set(state.homeFilters.selectedSubjects);
+    if (set.has(full)) set.delete(full);
+    else set.add(full);
+    state.homeFilters.selectedSubjects = Array.from(set);
+    render();
+    return;
+  }
+
+  if (action === 'toggle-type-filter') {
+    const val = target.dataset.val;
+    if (val === 'all') {
+      state.homeFilters.selectedTypes = [];
+    } else {
+      const set = new Set(state.homeFilters.selectedTypes);
+      if (set.has(val)) set.delete(val);
+      else set.add(val);
+      state.homeFilters.selectedTypes = Array.from(set);
     }
     render();
     return;
@@ -504,7 +555,15 @@ mainEl.addEventListener('click', async (e) => {
 
   // Mistakes tab actions
   if (action === 'mistake-subject') {
-    state.mistakeState.subject = target.dataset.val;
+    const val = target.dataset.val;
+    if (val === 'all') {
+      state.mistakeState.selectedSubjects = [];
+    } else {
+      const set = new Set(state.mistakeState.selectedSubjects);
+      if (set.has(val)) set.delete(val);
+      else set.add(val);
+      state.mistakeState.selectedSubjects = Array.from(set);
+    }
     render();
     return;
   }
@@ -519,11 +578,12 @@ mainEl.addEventListener('click', async (e) => {
 
   if (action === 'copy-mistakes-md') {
     const active = store.getActiveQuestions();
+    const selSet = new Set(state.mistakeState.selectedSubjects || []);
     const entries = active
       .map((q) => ({ question: q, progress: store.getProgress(q.id) }))
       .filter(({ question, progress }) => {
         if (!isMistakeQuestion(progress)) return false;
-        if (state.mistakeState.subject !== 'all' && question.subject !== state.mistakeState.subject) return false;
+        if (selSet.size > 0 && !selSet.has(question.subject)) return false;
         return true;
       });
 
@@ -534,7 +594,7 @@ mainEl.addEventListener('click', async (e) => {
 
     const md = buildMistakesMarkdown(entries, {
       includePrompt: store.settings.includeGeminiPrompt,
-      subjectLabel: state.mistakeState.subject === 'all' ? '全部科目' : state.mistakeState.subject
+      subjectLabel: selSet.size === 0 ? '全部科目' : Array.from(selSet).join('、')
     });
     const ok = await copyTextToClipboard(md);
     if (ok) showToast(`已複製 ${entries.length} 題錯題 Markdown，可直接貼給 Gemini！`, 'ok');
@@ -543,9 +603,10 @@ mainEl.addEventListener('click', async (e) => {
   }
 
   if (action === 'practice-mistakes') {
+    const selSet = new Set(state.mistakeState.selectedSubjects || []);
     const filtered = store.getActiveQuestions().filter((q) => {
       if (!isMistakeQuestion(store.getProgress(q.id))) return false;
-      if (state.mistakeState.subject !== 'all' && q.subject !== state.mistakeState.subject) return false;
+      if (selSet.size > 0 && !selSet.has(q.subject)) return false;
       return true;
     });
     startQuizFromFiltered(filtered, 0);

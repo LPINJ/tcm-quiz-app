@@ -75,7 +75,8 @@ export function renderHomeView(store, homeFilters) {
 
   const stats = computeOverallStats(active, store.progress);
   const hierarchy = getSubjectHierarchy(active);
-  const selectedGroupObj = hierarchy.find((g) => g.group === homeFilters.subjectGroup);
+  const selectedSubjectSet = new Set(homeFilters.selectedSubjects || []);
+  const selectedTypeSet = new Set(homeFilters.selectedTypes || []);
 
   const countByScope = {
     unmastered: filterQuestions(active, store.progress, { scope: 'unmastered' }).length,
@@ -85,9 +86,8 @@ export function renderHomeView(store, homeFilters) {
 
   const baseForTypes = filterQuestions(active, store.progress, {
     scope: homeFilters.scope,
-    subjectGroup: homeFilters.subjectGroup,
-    subjectFull: homeFilters.subjectFull,
-    type: 'all'
+    selectedSubjects: homeFilters.selectedSubjects,
+    selectedTypes: []
   });
 
   const typeCounts = {
@@ -110,28 +110,58 @@ export function renderHomeView(store, homeFilters) {
     `
     : '';
 
+  const groupsWithUnits = hierarchy.filter((g) => g.units.length > 0);
+  const visibleUnitGroups = homeFilters.showAllUnits
+    ? groupsWithUnits
+    : groupsWithUnits.filter((g) => g.allSubjects.some((s) => selectedSubjectSet.has(s)));
+
   const unitRowHtml =
-    selectedGroupObj && selectedGroupObj.units.length > 0
+    visibleUnitGroups.length > 0
       ? `
         <div class="filter-group">
-          <span class="filter-label">單元（${escapeHtml(selectedGroupObj.group)}）</span>
-          <div class="pill-list">
-            <button class="pill ${homeFilters.subjectFull === 'all' ? 'active' : ''}" data-action="home-filter" data-key="subjectFull" data-val="all" type="button">
-              此科全部
-            </button>
-            ${selectedGroupObj.units
+          <div class="filter-label-row">
+            <span class="filter-label">單元／範圍（可複選，點一下可取消或加選）</span>
+            ${
+              groupsWithUnits.length > visibleUnitGroups.length
+                ? `<button class="filter-inline-action" data-action="toggle-show-all-units" type="button">展開全部單元</button>`
+                : homeFilters.showAllUnits
+                  ? `<button class="filter-inline-action" data-action="toggle-show-all-units" type="button">只顯示已選科目單元</button>`
+                  : ''
+            }
+          </div>
+          <div class="unit-panel">
+            ${visibleUnitGroups
               .map(
-                (u) => `
-                <button class="pill ${homeFilters.subjectFull === u.full ? 'active' : ''}" data-action="home-filter" data-key="subjectFull" data-val="${escapeHtml(u.full)}" type="button">
-                  ${escapeHtml(u.unit)} <span class="pill-count">${u.count}</span>
-                </button>
-              `
+                (g) => `
+                  <div>
+                    <div class="unit-group-title">${escapeHtml(g.group)}</div>
+                    <div class="pill-list">
+                      ${g.units
+                        .map((u) => {
+                          const isSelected = selectedSubjectSet.has(u.full);
+                          return `
+                            <button class="pill ${isSelected ? 'active' : ''}" data-action="toggle-subject-unit" data-val="${escapeHtml(u.full)}" type="button" aria-pressed="${isSelected}">
+                              ${isSelected ? '✓ ' : ''}${escapeHtml(u.unit)} <span class="pill-count">${u.count}</span>
+                            </button>
+                          `;
+                        })
+                        .join('')}
+                    </div>
+                  </div>
+                `
               )
               .join('')}
           </div>
         </div>
       `
-      : '';
+      : groupsWithUnits.length > 0
+        ? `
+          <div class="filter-label-row">
+            <span class="helper-text" style="font-size:12px;">點選上方科目即可展開其細分單元，或直接展開全部單元複選：</span>
+            <button class="filter-inline-action" data-action="toggle-show-all-units" type="button">展開全部單元</button>
+          </div>
+        `
+        : '';
 
   return `
     <div class="stack-md">
@@ -180,19 +210,31 @@ export function renderHomeView(store, homeFilters) {
         </div>
 
         <div class="filter-group">
-          <span class="filter-label">科目</span>
+          <div class="filter-label-row">
+            <span class="filter-label">科目（可複選${selectedSubjectSet.size > 0 ? `・已選 ${selectedSubjectSet.size} 個範圍` : ''}）</span>
+            ${
+              selectedSubjectSet.size > 0
+                ? `<button class="filter-inline-action" data-action="clear-subject-filter" type="button">重設為全部</button>`
+                : ''
+            }
+          </div>
           <div class="pill-list">
-            <button class="pill ${homeFilters.subjectGroup === 'all' ? 'active' : ''}" data-action="home-filter" data-key="subjectGroup" data-val="all" type="button">
+            <button class="pill ${selectedSubjectSet.size === 0 ? 'active' : ''}" data-action="clear-subject-filter" type="button" aria-pressed="${selectedSubjectSet.size === 0}">
               全部科目
             </button>
             ${hierarchy
-              .map(
-                (g) => `
-                <button class="pill ${homeFilters.subjectGroup === g.group ? 'active' : ''}" data-action="home-filter" data-key="subjectGroup" data-val="${escapeHtml(g.group)}" type="button">
-                  ${escapeHtml(g.group)} <span class="pill-count">${g.count}</span>
-                </button>
-              `
-              )
+              .map((g) => {
+                const pickedCount = g.allSubjects.filter((s) => selectedSubjectSet.has(s)).length;
+                const isFull = pickedCount > 0 && pickedCount === g.allSubjects.length;
+                const isPartial = pickedCount > 0 && pickedCount < g.allSubjects.length;
+                const cls = isFull ? 'active' : isPartial ? 'is-partial' : '';
+                const countLabel = isPartial ? `${pickedCount}/${g.allSubjects.length}單元` : String(g.count);
+                return `
+                  <button class="pill ${cls}" data-action="toggle-subject-group" data-val="${escapeHtml(g.group)}" type="button" aria-pressed="${isFull || isPartial}">
+                    ${isFull ? '✓ ' : ''}${escapeHtml(g.group)} <span class="pill-count">${countLabel}</span>
+                  </button>
+                `;
+              })
               .join('')}
           </div>
         </div>
@@ -200,14 +242,17 @@ export function renderHomeView(store, homeFilters) {
         ${unitRowHtml}
 
         <div class="filter-group">
-          <span class="filter-label">題型</span>
+          <span class="filter-label">題型（可複選）</span>
           <div class="pill-list">
-            ${['all', 'mcq', 'qa', 'fill', 'match']
+            <button class="pill ${selectedTypeSet.size === 0 ? 'active' : ''}" data-action="toggle-type-filter" data-val="all" type="button" aria-pressed="${selectedTypeSet.size === 0}">
+              全部 <span class="pill-count">${typeCounts.all}</span>
+            </button>
+            ${['mcq', 'qa', 'fill', 'match']
               .map((t) => {
-                const label = t === 'all' ? '全部' : TYPE_LABELS[t];
+                const isSel = selectedTypeSet.has(t);
                 return `
-                  <button class="pill ${homeFilters.type === t ? 'active' : ''}" data-action="home-filter" data-key="type" data-val="${t}" type="button">
-                    ${label} <span class="pill-count">${typeCounts[t]}</span>
+                  <button class="pill ${isSel ? 'active' : ''}" data-action="toggle-type-filter" data-val="${t}" type="button" aria-pressed="${isSel}">
+                    ${isSel ? '✓ ' : ''}${TYPE_LABELS[t]} <span class="pill-count">${typeCounts[t]}</span>
                   </button>
                 `;
               })
@@ -685,11 +730,12 @@ export function renderMistakesView(store, mistakeState) {
     .filter(({ progress }) => isMistakeQuestion(progress));
 
   const subjects = Array.from(new Set(allMistakes.map((m) => m.question.subject))).sort();
-  const selectedSubject = subjects.includes(mistakeState.subject) ? mistakeState.subject : 'all';
+  const validSelected = (mistakeState.selectedSubjects || []).filter((s) => subjects.includes(s));
+  const selectedSet = new Set(validSelected);
   const filtered =
-    selectedSubject === 'all'
+    selectedSet.size === 0
       ? allMistakes
-      : allMistakes.filter((m) => m.question.subject === selectedSubject);
+      : allMistakes.filter((m) => selectedSet.has(m.question.subject));
 
   if (allMistakes.length === 0) {
     return `
@@ -742,17 +788,18 @@ export function renderMistakesView(store, mistakeState) {
       <section class="card stack-sm">
         <h2 class="section-title" style="margin:0;">錯題本與 Gemini 觀念回流</h2>
         <div class="filter-group">
-          <span class="filter-label">依科目篩選</span>
+          <span class="filter-label">依科目／單元篩選（可複選）</span>
           <div class="pill-list">
-            <button class="pill ${selectedSubject === 'all' ? 'active' : ''}" data-action="mistake-subject" data-val="all" type="button">
+            <button class="pill ${selectedSet.size === 0 ? 'active' : ''}" data-action="mistake-subject" data-val="all" type="button" aria-pressed="${selectedSet.size === 0}">
               全部錯題 <span class="pill-count">${allMistakes.length}</span>
             </button>
             ${subjects
               .map((subj) => {
                 const cnt = allMistakes.filter((m) => m.question.subject === subj).length;
+                const isSel = selectedSet.has(subj);
                 return `
-                  <button class="pill ${selectedSubject === subj ? 'active' : ''}" data-action="mistake-subject" data-val="${escapeHtml(subj)}" type="button">
-                    ${escapeHtml(subj)} <span class="pill-count">${cnt}</span>
+                  <button class="pill ${isSel ? 'active' : ''}" data-action="mistake-subject" data-val="${escapeHtml(subj)}" type="button" aria-pressed="${isSel}">
+                    ${isSel ? '✓ ' : ''}${escapeHtml(subj)} <span class="pill-count">${cnt}</span>
                   </button>
                 `;
               })
