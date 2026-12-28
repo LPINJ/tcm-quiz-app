@@ -1,6 +1,6 @@
 // Mistake Book Markdown export for Gemini concept reinforcement + 4-type JSON import template
 
-import { TYPE_LABELS, splitFillStem } from './engine.js';
+import { getQuestionTypeLabel, splitFillStem } from './engine.js';
 
 export const DEFAULT_GEMINI_PROMPT = [
   '請擔任我的中醫／考試觀念教練。以下是我刷題時答錯或標記不熟的題目，請針對每一題：',
@@ -67,7 +67,7 @@ function getStatusBadge(progress) {
 
 export function formatQuestionAsMarkdown(q, p, index) {
   const lines = [];
-  const typeLabel = TYPE_LABELS[q.type] || q.type;
+  const typeLabel = getQuestionTypeLabel(q);
   const statusLabel = getStatusBadge(p);
 
   lines.push(`### ${index + 1}. [${q.subject}]（${typeLabel}題｜${statusLabel}）`);
@@ -126,6 +126,70 @@ export function buildMistakesMarkdown(entries, { includePrompt = true, subjectLa
   });
 
   return sections.join('\n\n');
+}
+
+export function buildFlaggedTextList(flaggedQuestions) {
+  const lines = [];
+  lines.push(`## 待修題目清單（共 ${flaggedQuestions.length} 題）`);
+  lines.push('請協助修正以下標記有問題的題目，並回傳修正後的標準 JSON 陣列（保留原 id 即可覆寫更新）：');
+  lines.push('');
+
+  flaggedQuestions.forEach((q, idx) => {
+    const typeLabel = getQuestionTypeLabel(q);
+    lines.push(`### ${idx + 1}. \`${q.id}\` [${q.subject}]（${typeLabel}題）`);
+    lines.push(`- **待修原因**：${q.flagReason || '（未填寫原因）'}`);
+    lines.push(`- **題幹**：${q.question}`);
+    if (q.type === 'mcq') {
+      lines.push(`- **選項**：${(q.options || []).join(' / ')}`);
+      lines.push(`- **答案**：${q.answer}`);
+    } else if (q.type === 'fill') {
+      lines.push(`- **blanks**：${JSON.stringify(q.blanks || [])}`);
+    } else if (q.type === 'match') {
+      lines.push(`- **pairs**：${(q.pairs || []).map((p) => `${p.left}→${p.right}`).join('；')}`);
+    } else {
+      lines.push(`- **參考答案**：${q.answer}`);
+    }
+    if (q.explanation) lines.push(`- **解析**：${q.explanation}`);
+    if (q.mnemonic) lines.push(`- **口訣**：${q.mnemonic}`);
+    lines.push('');
+  });
+
+  return lines.join('\n').trim();
+}
+
+export function buildImportErrorReport(report) {
+  if (!report) return '';
+  const lines = [];
+  lines.push('=== 墨韻刷題 JSON 匯入檢查報告 ===');
+  lines.push(
+    `摘要：新增 ${report.added || 0} 題｜更新 ${report.updated || 0} 題｜將移除／封存 ${report.archived || 0} 題｜略過 ${report.skipped || 0} 題`
+  );
+
+  const errors = report.errors || [];
+  if (errors.length > 0) {
+    lines.push('');
+    lines.push(`【格式錯誤・已略過（${errors.length} 題）】`);
+    errors.forEach((err, i) => {
+      if (typeof err === 'string') {
+        lines.push(`${i + 1}. ${err}`);
+      } else {
+        const snippet = err.question ? `｜題幹：${err.question.slice(0, 48)}${err.question.length > 48 ? '…' : ''}` : '';
+        lines.push(`${i + 1}. 第 ${err.index} 筆${err.id ? ` (${err.id})` : ''}：${err.message}${snippet}`);
+      }
+    });
+  }
+
+  const warnings = report.warnings || [];
+  if (warnings.length > 0) {
+    lines.push('');
+    lines.push(`【品質黃燈警告（${warnings.length} 題，狀態：${report.skipWarned ? '已選擇略過' : '允許繼續匯入'}）】`);
+    warnings.forEach((w, i) => {
+      const snippet = w.question ? `｜題幹：${w.question.slice(0, 48)}${w.question.length > 48 ? '…' : ''}` : '';
+      lines.push(`${i + 1}. 第 ${w.index} 筆 (${w.id} / ${w.subject})：${(w.reasons || []).join('；')}${snippet}`);
+    });
+  }
+
+  return lines.join('\n');
 }
 
 export async function copyTextToClipboard(text) {

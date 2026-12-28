@@ -1,20 +1,24 @@
 // Main application controller, router, event wiring, keyboard shortcuts, and PWA registration
 
-import { QuizStore } from './store.js';
+import { QuizStore, parseSrsIntervals } from './store.js';
 import {
   applyFeedback,
   buildQuizQueue,
   checkMcqAnswer,
+  checkMultiMcqAnswer,
   computeOverallStats,
   filterQuestions,
   getSubjectHierarchy,
   isMistakeQuestion,
+  isMultiSelectMcq,
   requeueInSession,
   shuffleMatchRightOrder
 } from './engine.js';
 import { syncWithGas, testGasConnection } from './sync.js';
 import {
   SAMPLE_IMPORT_TEMPLATE,
+  buildFlaggedTextList,
+  buildImportErrorReport,
   buildMistakesMarkdown,
   copyTextToClipboard
 } from './export.js';
@@ -31,7 +35,8 @@ const store = new QuizStore();
 const state = {
   tab: 'home', // 'home' | 'quiz' | 'mistakes' | 'bank' | 'settings'
   homeFilters: {
-    scope: 'unmastered',
+    scope: 'due', // 'due' | 'unmastered' | 'mistakes'
+    freePractice: false,
     selectedSubjects: [],
     showAllUnits: false,
     selectedTypes: [],
@@ -45,7 +50,13 @@ const state = {
   bankState: {
     subtab: 'import',
     pasteText: '',
+    syncSubject: false,
+    syncScopeMode: 'exact', // 'exact' | 'prefix'
+    skipWarned: false,
+    previewFileName: '',
+    importPreview: null,
     lastImportResult: null,
+    statusFilter: 'active', // 'active' | 'flagged' | 'archived'
     search: '',
     subject: 'all',
     type: 'all',
@@ -53,7 +64,9 @@ const state = {
   },
   sync: {
     syncing: false,
-    lastMessage: ''
+    lastMessage: '',
+    answersSinceSync: 0,
+    lastBgAttemptAt: 0
   }
 };
 
@@ -68,14 +81,50 @@ const pendingBadge = document.getElementById('pending-badge');
 const navMistakesBadge = document.getElementById('nav-mistakes-badge');
 const toastContainer = document.getElementById('toast-container');
 
-function showToast(message, variant = 'default') {
+function showToast(message, variant = 'default', { actionLabel = '', onAction = null, duration = 2800 } = {}) {
   const el = document.createElement('div');
-  el.className = `toast ${variant === 'ok' ? 'ok' : variant === 'err' ? 'err' : ''}`;
-  el.textContent = message;
+  el.className = `toast ${variant === 'ok' ? 'ok' : variant === 'err' ? 'err' : ''}${actionLabel ? ' has-action' : ''}`;
+
+  const msgSpan = document.createElement('span');
+  msgSpan.textContent = message;
+  el.appendChild(msgSpan);
+
+  let timer = null;
+  if (actionLabel && typeof onAction === 'function') {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action-btn';
+    btn.textContent = actionLabel;
+    btn.addEventListener('click', () => {
+      if (timer) clearTimeout(timer);
+      el.remove();
+      onAction();
+    });
+    el.appendChild(btn);
+  }
+
   toastContainer.appendChild(el);
-  setTimeout(() => {
+  const ttl = actionLabel ? Math.max(duration, 5500) : duration;
+  timer = setTimeout(() => {
     el.remove();
-  }, 2800);
+  }, ttl);
+}
+
+function getFeedbackOptions(isRetry) {
+  return {
+    isRetry,
+    masteryTarget: store.settings.masteryTarget || 2,
+    srsIntervals: store.settings.srsIntervals,
+    fuzzyDelayMode: store.settings.fuzzyDelayMode || '10m'
+  };
+}
+
+function recordAnswerAndMaybeSync() {
+  state.sync.answersSinceSync += 1;
+  if (state.sync.answersSinceSync >= 5) {
+    state.sync.answersSinceSync = 0;
+    runSync({ silent: true });
+  }
 }
 
 function createInitialCardState(question) {
@@ -83,10 +132,12 @@ function createInitialCardState(question) {
   return {
     revealed: false,
     preProgress: prevProgress,
-    // MCQ
+    // MCQ (single & multi-select)
     selectedIndex: null,
+    selectedIndices: [],
     mcqIsCorrect: false,
     mcqCorrectIndex: -1,
+    mcqMultiResult: null,
     // Fill
     fillValues: question.type === 'fill' ? (question.blanks || []).map(() => '') : [],
     // Match
@@ -108,6 +159,9 @@ function startQuizFromFiltered(filteredQuestions, limit = 0) {
     queue,
     index: 0,
     finished: false,
+    menuOpen: false,
+    flagDialogOpen: false,
+    flagReasonDraft: '',
     cardState: createInitialCardState(firstQ),
     summary: { solid: 0, fuzzy: 0, wrong: 0, newlyMastered: 0 },
     lastFilterSnapshot: { ...state.homeFilters }
@@ -120,17 +174,28 @@ function startQuizFromFiltered(filteredQuestions, limit = 0) {
 function advanceQuizCard() {
   const session = state.session;
   if (!session) return;
+  session.menuOpen = false;
+  session.flagDialogOpen = false;
+
   if (session.index + 1 >= session.queue.length) {
     session.finished = true;
     render();
     window.scrollTo({ top: 0, behavior: 'instant' });
     // Auto background sync at end of round
+    state.sync.answersSinceSync = 0;
     runSync({ silent: true });
     return;
   }
   session.index += 1;
   const nextItem = session.queue[session.index];
   const nextQ = store.getQuestion(nextItem.id);
+  if (!nextQ) {
+    // Skip any question that became archived/deleted mid-session
+    session.queue.splice(session.index, 1);
+    session.index -= 1;
+    advanceQuizCard();
+    return;
+  }
   session.cardState = createInitialCardState(nextQ);
   render();
   window.scrollTo({ top: 0, behavior: 'instant' });
@@ -143,17 +208,14 @@ function commitFeedbackAndAdvance(outcome) {
   const prev = session.cardState.preProgress || store.getProgress(item.id);
   const wasMastered = prev.status === 'mastered';
 
-  const updated = applyFeedback(prev, outcome, {
-    isRetry: item.isRetry,
-    masteryTarget: store.settings.masteryTarget || 2
-  });
+  const updated = applyFeedback(prev, outcome, getFeedbackOptions(item.isRetry));
   store.saveProgress(updated);
 
   if (outcome === 'solid') {
     session.summary.solid += 1;
     if (!wasMastered && updated.status === 'mastered') {
       session.summary.newlyMastered += 1;
-      showToast('恭喜！此題已連對達標畢業', 'ok');
+      showToast(`恭喜！此題已連對掌握（${updated.intervalDays} 天後複習）`, 'ok');
     }
   } else if (outcome === 'fuzzy') {
     session.summary.fuzzy += 1;
@@ -163,7 +225,82 @@ function commitFeedbackAndAdvance(outcome) {
     session.queue = requeueInSession(session.queue, session.index, item.id);
   }
 
+  recordAnswerAndMaybeSync();
   advanceQuizCard();
+}
+
+function archiveQuestionInQuiz(id) {
+  const session = state.session;
+  if (!session || session.finished) return;
+  if (!store.archiveQuestion(id)) return;
+
+  const prevQueueSnapshot = [...session.queue];
+  const prevIndexSnapshot = session.index;
+  const prevCardStateSnapshot = session.cardState;
+
+  session.menuOpen = false;
+  session.flagDialogOpen = false;
+
+  // Remove current & any future queued occurrences of this ID
+  const nextQueue = [];
+  let removedBeforeOrAt = 0;
+  session.queue.forEach((entry, idx) => {
+    if (entry.id === id) {
+      if (idx < session.index) removedBeforeOrAt += 1;
+    } else {
+      nextQueue.push(entry);
+    }
+  });
+
+  session.queue = nextQueue;
+  session.index = Math.max(0, session.index - removedBeforeOrAt);
+
+  if (session.queue.length === 0 || session.index >= session.queue.length) {
+    session.finished = true;
+  } else {
+    const nextQ = store.getQuestion(session.queue[session.index].id);
+    if (nextQ) {
+      session.cardState = createInitialCardState(nextQ);
+    } else {
+      session.finished = true;
+    }
+  }
+
+  render();
+  runSync({ silent: true });
+  showToast('已停用並封存此題，不再抽出', 'ok', {
+    actionLabel: '復原',
+    onAction: () => {
+      if (store.restoreQuestion(id)) {
+        if (state.tab === 'quiz' && state.session === session) {
+          session.queue = prevQueueSnapshot;
+          session.index = prevIndexSnapshot;
+          session.finished = false;
+          session.cardState = prevCardStateSnapshot;
+        }
+        showToast('已復原此題', 'ok');
+        render();
+        runSync({ silent: true });
+      }
+    }
+  });
+}
+
+function recomputeImportPreview() {
+  const ta = document.getElementById('json-paste-area');
+  const raw = (ta ? ta.value : state.bankState.pasteText).trim();
+  state.bankState.pasteText = ta ? ta.value : state.bankState.pasteText;
+  if (!raw) {
+    state.bankState.importPreview = null;
+    return null;
+  }
+  const analysis = store.analyzeImportJson(raw, {
+    syncSubject: state.bankState.syncSubject,
+    syncScopeMode: state.bankState.syncScopeMode,
+    skipWarned: state.bankState.skipWarned
+  });
+  state.bankState.importPreview = analysis;
+  return analysis;
 }
 
 function updateTopBarAndNav() {
@@ -212,9 +349,9 @@ function updateTopBarAndNav() {
         minute: '2-digit',
         hour12: false
       });
-      syncStatusEl.textContent = pending > 0 ? `待同步` : `已同步 ${timeStr}`;
+      syncStatusEl.textContent = pending > 0 ? '待同步' : `已同步 ${timeStr}`;
     } else {
-      syncStatusEl.textContent = '尚未同步';
+      syncStatusEl.textContent = pending > 0 ? '待同步' : '尚未同步';
     }
     syncBtnLabel.textContent = '同步';
     pendingBadge.textContent = String(pending);
@@ -238,7 +375,7 @@ function render() {
   }
 }
 
-async function runSync({ silent = false } = {}) {
+async function runSync({ silent = false, keepalive = false } = {}) {
   if (state.sync.syncing) return;
   if (!store.settings.gasUrl || !store.settings.gasUrl.trim()) {
     if (!silent) {
@@ -254,12 +391,14 @@ async function runSync({ silent = false } = {}) {
   }
 
   state.sync.syncing = true;
+  state.sync.lastBgAttemptAt = Date.now();
   updateTopBarAndNav();
 
   try {
-    const res = await syncWithGas(store);
+    const res = await syncWithGas(store, { keepalive });
     if (res.ok) {
-      state.sync.lastMessage = `成功同步（共 ${res.questionCount} 題）`;
+      state.sync.answersSinceSync = 0;
+      state.sync.lastMessage = `成功同步（啟用 ${res.questionCount} 題${res.archivedCount ? `・封存 ${res.archivedCount} 題` : ''}）`;
       if (!silent) showToast(`同步完成（共 ${res.questionCount} 題）`, 'ok');
     }
   } catch (err) {
@@ -267,7 +406,12 @@ async function runSync({ silent = false } = {}) {
     if (!silent) showToast(`同步失敗：${err.message}`, 'err');
   } finally {
     state.sync.syncing = false;
-    render();
+    // Never interrupt an active quiz card's DOM/input focus when a silent background sync completes
+    if (silent && state.tab === 'quiz' && state.session && !state.session.finished) {
+      updateTopBarAndNav();
+    } else {
+      render();
+    }
   }
 }
 
@@ -287,11 +431,19 @@ function downloadJsonFile(filename, content) {
    Global Event Delegation
    ============================================================ */
 document.getElementById('brand-home').addEventListener('click', () => {
-  if (state.tab === 'quiz' && state.session && !state.session.finished) {
+  const leavingActiveQuiz = state.tab === 'quiz' && state.session && !state.session.finished;
+  if (leavingActiveQuiz) {
     if (!confirm('確定要離開本輪刷題嗎？已作答題目的進度皆已存檔。')) return;
   }
   state.tab = 'home';
+  if (leavingActiveQuiz) {
+    state.session = null;
+  }
   render();
+  if (leavingActiveQuiz && (store.meta.pendingChanges || 0) > 0) {
+    state.sync.answersSinceSync = 0;
+    runSync({ silent: true });
+  }
 });
 
 syncBtn.addEventListener('click', () => {
@@ -306,7 +458,20 @@ document.getElementById('bottom-nav').addEventListener('click', (e) => {
   window.scrollTo({ top: 0, behavior: 'instant' });
 });
 
+// Close quiz overflow menu when clicking outside
+document.addEventListener('click', (e) => {
+  if (state.tab === 'quiz' && state.session?.menuOpen && !e.target.closest('.card-menu-wrap')) {
+    state.session.menuOpen = false;
+    render();
+  }
+});
+
 mainEl.addEventListener('click', async (e) => {
+  // Ignore clicks on modal backdrop if they originated inside modal card
+  if (e.target.closest('[data-stop-propagation="true"]') && !e.target.closest('[data-action]')) {
+    return;
+  }
+
   const target = e.target.closest('[data-action]');
   if (!target) return;
   const action = target.dataset.action;
@@ -413,10 +578,97 @@ mainEl.addEventListener('click', async (e) => {
     state.tab = 'home';
     state.session = null;
     render();
+    // Auto background sync when clicking 結束 to return home
+    if ((store.meta.pendingChanges || 0) > 0) {
+      state.sync.answersSinceSync = 0;
+      runSync({ silent: true });
+    }
     return;
   }
 
-  // MCQ interactions
+  // Quiz Card Quick Actions (⋯ Menu / Flag / Archive)
+  if (action === 'toggle-quiz-menu') {
+    if (!state.session) return;
+    state.session.menuOpen = !state.session.menuOpen;
+    render();
+    return;
+  }
+
+  if (action === 'open-flag-dialog') {
+    if (!state.session || state.session.finished) return;
+    const item = state.session.queue[state.session.index];
+    const q = store.getQuestion(item.id);
+    if (!q) return;
+    state.session.menuOpen = false;
+    state.session.flagDialogOpen = true;
+    state.session.flagReasonDraft = q.flagReason || '';
+    render();
+    document.getElementById('flag-reason-input')?.focus();
+    return;
+  }
+
+  if (action === 'close-flag-dialog') {
+    if (!state.session) return;
+    // If clicking backdrop, ensure click was directly on backdrop or close button
+    if (target.classList.contains('modal-backdrop') && e.target !== target) return;
+    state.session.flagDialogOpen = false;
+    render();
+    return;
+  }
+
+  if (action === 'pick-flag-reason') {
+    if (!state.session) return;
+    const chip = target.dataset.val || '';
+    const input = document.getElementById('flag-reason-input');
+    const cur = (input ? input.value : state.session.flagReasonDraft || '').trim();
+    const parts = cur ? cur.split(/[、,，\s]+/).filter(Boolean) : [];
+    if (!parts.includes(chip)) parts.push(chip);
+    const nextVal = parts.join('、');
+    state.session.flagReasonDraft = nextVal;
+    if (input) {
+      input.value = nextVal;
+      input.focus();
+    }
+    return;
+  }
+
+  if (action === 'save-flag-question') {
+    const id = target.dataset.id;
+    const input = document.getElementById('flag-reason-input');
+    const reason = (input ? input.value : state.session?.flagReasonDraft || '').trim();
+    if (store.setQuestionFlag(id, true, reason)) {
+      if (state.session) {
+        state.session.flagDialogOpen = false;
+        state.session.flagReasonDraft = '';
+      }
+      showToast('已標記待修，可於題庫管理集中匯出修正', 'ok');
+      render();
+      runSync({ silent: true });
+    }
+    return;
+  }
+
+  if (action === 'unflag-current-question') {
+    const id = target.dataset.id;
+    if (store.setQuestionFlag(id, false, '')) {
+      if (state.session) {
+        state.session.flagDialogOpen = false;
+        state.session.flagReasonDraft = '';
+      }
+      showToast('已取消待修標記', 'ok');
+      render();
+      runSync({ silent: true });
+    }
+    return;
+  }
+
+  if (action === 'archive-current-question') {
+    const id = target.dataset.id;
+    archiveQuestionInQuiz(id);
+    return;
+  }
+
+  // MCQ interactions (single-select & multi-select)
   if (action === 'mcq-select') {
     const session = state.session;
     if (!session || session.cardState.revealed) return;
@@ -430,13 +682,53 @@ mainEl.addEventListener('click', async (e) => {
     session.cardState.mcqIsCorrect = isCorrect;
     session.cardState.mcqCorrectIndex = correctIndex;
 
-    // On wrong MCQ choice: immediately persist wrong outcome (streak -> 0) so even closing the tab saves it.
+    // On wrong MCQ choice: immediately persist wrong outcome (streak -> 0, reset interval) so even closing the tab saves it.
     // User can still override via the '答對但不熟' button right below!
     if (!isCorrect) {
-      const wrongProg = applyFeedback(session.cardState.preProgress, 'wrong', {
-        isRetry: item.isRetry,
-        masteryTarget: store.settings.masteryTarget || 2
-      });
+      const wrongProg = applyFeedback(session.cardState.preProgress, 'wrong', getFeedbackOptions(item.isRetry));
+      store.saveProgress(wrongProg);
+    }
+    render();
+    return;
+  }
+
+  if (action === 'mcq-multi-toggle') {
+    const session = state.session;
+    if (!session || session.cardState.revealed) return;
+    const idx = Number(target.dataset.index);
+    const set = new Set(session.cardState.selectedIndices || []);
+    if (set.has(idx)) set.delete(idx);
+    else set.add(idx);
+    session.cardState.selectedIndices = Array.from(set).sort((a, b) => a - b);
+    render();
+    return;
+  }
+
+  if (action === 'mcq-multi-clear') {
+    const session = state.session;
+    if (!session || session.cardState.revealed) return;
+    session.cardState.selectedIndices = [];
+    render();
+    return;
+  }
+
+  if (action === 'mcq-multi-submit') {
+    const session = state.session;
+    if (!session || session.cardState.revealed) return;
+    const selected = session.cardState.selectedIndices || [];
+    if (selected.length === 0) return;
+
+    const item = session.queue[session.index];
+    const q = store.getQuestion(item.id);
+    const result = checkMultiMcqAnswer(q, selected);
+
+    session.cardState.revealed = true;
+    session.cardState.mcqIsCorrect = result.isCorrect;
+    session.cardState.mcqMultiResult = result;
+
+    // On partial/missed or wrong answer: persist wrong safely (user can choose 答對但不熟 below to keep streak while still rescheduling/entering mistakes)
+    if (!result.isCorrect) {
+      const wrongProg = applyFeedback(session.cardState.preProgress, 'wrong', getFeedbackOptions(item.isRetry));
       store.saveProgress(wrongProg);
     }
     render();
@@ -449,6 +741,7 @@ mainEl.addEventListener('click', async (e) => {
     const item = session.queue[session.index];
     session.summary.wrong += 1;
     session.queue = requeueInSession(session.queue, session.index, item.id);
+    recordAnswerAndMaybeSync();
     advanceQuizCard();
     return;
   }
@@ -620,27 +913,75 @@ mainEl.addEventListener('click', async (e) => {
     return;
   }
 
-  if (action === 'import-json') {
+  if (action === 'bank-status-filter') {
+    state.bankState.statusFilter = target.dataset.val || 'active';
+    state.bankState.subject = 'all';
+    render();
+    return;
+  }
+
+  if (action === 'set-import-sync-scope') {
+    state.bankState.syncScopeMode = target.dataset.val === 'prefix' ? 'prefix' : 'exact';
+    if (state.bankState.importPreview) recomputeImportPreview();
+    render();
+    return;
+  }
+
+  if (action === 'preview-import-json') {
     const ta = document.getElementById('json-paste-area');
     const raw = (ta ? ta.value : state.bankState.pasteText).trim();
     if (!raw) {
       showToast('請先貼上 JSON 內容或上傳 .json 檔案', 'err');
       return;
     }
-    const res = store.importQuestionsFromJson(raw);
+    state.bankState.previewFileName = '';
+    const analysis = recomputeImportPreview();
+    if (analysis && !analysis.ok) {
+      showToast(analysis.error, 'err');
+    }
+    render();
+    return;
+  }
+
+  if (action === 'confirm-import-json') {
+    const preview = state.bankState.importPreview;
+    if (!preview || !preview.ok) return;
+    const res = store.commitImportAnalysis(preview);
     state.bankState.lastImportResult = res;
-    if (res.ok && res.added + res.updated > 0) {
+    state.bankState.importPreview = null;
+    state.bankState.previewFileName = '';
+    if (res.ok && res.added + res.updated + res.archived > 0) {
       state.bankState.pasteText = '';
-      showToast(`匯入成功：新增 ${res.added} 題、更新 ${res.updated} 題`, 'ok');
+      const archPart = res.archived > 0 ? `、封存 ${res.archived} 題` : '';
+      showToast(`匯入完成：新增 ${res.added} 題、更新 ${res.updated} 題${archPart}`, 'ok');
       render();
       runSync({ silent: true });
     } else if (!res.ok) {
       showToast(res.error, 'err');
       render();
     } else {
-      showToast('沒有有效題目可匯入，請查看下方錯誤說明', 'err');
+      showToast('沒有任何變更需要寫入', 'err');
       render();
     }
+    return;
+  }
+
+  if (action === 'cancel-import-preview') {
+    state.bankState.importPreview = null;
+    state.bankState.previewFileName = '';
+    render();
+    return;
+  }
+
+  if (action === 'copy-import-error-report') {
+    const src = target.dataset.source === 'preview' ? state.bankState.importPreview : state.bankState.lastImportResult;
+    const reportText = buildImportErrorReport(src);
+    if (!reportText) {
+      showToast('目前沒有可複製的錯誤報告', 'err');
+      return;
+    }
+    const ok = await copyTextToClipboard(reportText);
+    showToast(ok ? '已複製匯入錯誤與警告報告' : '複製失敗', ok ? 'ok' : 'err');
     return;
   }
 
@@ -652,6 +993,8 @@ mainEl.addEventListener('click', async (e) => {
 
   if (action === 'clear-import-text') {
     state.bankState.pasteText = '';
+    state.bankState.importPreview = null;
+    state.bankState.previewFileName = '';
     state.bankState.lastImportResult = null;
     render();
     return;
@@ -665,18 +1008,91 @@ mainEl.addEventListener('click', async (e) => {
     return;
   }
 
+  if (action === 'toggle-bank-flag') {
+    const id = target.dataset.id;
+    const q = store.getQuestionAny(id);
+    if (!q) return;
+    if (q.flagged) {
+      store.setQuestionFlag(id, false, '');
+      showToast('已取消待修標記', 'ok');
+    } else {
+      const reason = prompt('請輸入簡短待修原因（選填，例如：題幹截斷／缺選項／答案疑義）：', '');
+      if (reason === null) return;
+      store.setQuestionFlag(id, true, reason);
+      showToast('已加入待修清單', 'ok');
+    }
+    render();
+    runSync({ silent: true });
+    return;
+  }
+
+  if (action === 'archive-question') {
+    const id = target.dataset.id;
+    if (store.archiveQuestion(id)) {
+      render();
+      runSync({ silent: true });
+      showToast('已封存並移出出題池', 'ok', {
+        actionLabel: '復原',
+        onAction: () => {
+          if (store.restoreQuestion(id)) {
+            showToast('已恢復啟用此題', 'ok');
+            render();
+            runSync({ silent: true });
+          }
+        }
+      });
+    }
+    return;
+  }
+
+  if (action === 'restore-question') {
+    const id = target.dataset.id;
+    if (store.restoreQuestion(id)) {
+      showToast('已恢復啟用此題', 'ok');
+      render();
+      runSync({ silent: true });
+    }
+    return;
+  }
+
   if (action === 'delete-question') {
     const id = target.dataset.id;
-    if (!confirm(`確定要刪除題目 ${id} 嗎？`)) return;
+    if (!confirm(`確定要永久刪除題目 ${id} 嗎？`)) return;
     store.deleteQuestion(id);
     showToast('已刪除題目', 'ok');
     render();
+    runSync({ silent: true });
+    return;
+  }
+
+  if (action === 'export-flagged-json') {
+    const flagged = store.getFlaggedQuestions();
+    if (flagged.length === 0) {
+      showToast('目前沒有待修題目可匯出', 'err');
+      return;
+    }
+    const json = store.exportFlaggedQuestionsJson();
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadJsonFile(`tcm-quiz-flagged-${dateStr}.json`, json);
+    showToast(`已下載 ${flagged.length} 題待修 JSON`, 'ok');
+    return;
+  }
+
+  if (action === 'copy-flagged-text') {
+    const flagged = store.getFlaggedQuestions();
+    if (flagged.length === 0) {
+      showToast('目前沒有待修題目可複製', 'err');
+      return;
+    }
+    const text = buildFlaggedTextList(flagged);
+    const ok = await copyTextToClipboard(text);
+    showToast(ok ? `已複製 ${flagged.length} 題待修文字清單` : '複製失敗', ok ? 'ok' : 'err');
     return;
   }
 
   if (action === 'reset-mastered-filtered') {
     const n = store.resetMastered({ subjectFull: state.bankState.subject });
-    showToast(n > 0 ? `已將 ${n} 題已畢業題目重新加入待刷清單` : '目前沒有已畢業題目', 'ok');
+    showToast(n > 0 ? `已將 ${n} 題已掌握題目重新加入待刷清單` : '目前沒有已掌握題目', 'ok');
     render();
     return;
   }
@@ -693,7 +1109,35 @@ mainEl.addEventListener('click', async (e) => {
   if (action === 'set-mastery') {
     const val = Number(target.dataset.val) === 3 ? 3 : 2;
     store.updateSettings({ masteryTarget: val });
-    showToast(`已調整為連對 ${val} 次自動畢業`, 'ok');
+    showToast(`已調整為連對 ${val} 次掌握`, 'ok');
+    render();
+    return;
+  }
+
+  if (action === 'set-srs-preset') {
+    const parsed = parseSrsIntervals(target.dataset.val);
+    store.updateSettings({ srsIntervals: parsed });
+    showToast(`已套用間隔排程：${parsed.join(' → ')} 天`, 'ok');
+    render();
+    return;
+  }
+
+  if (action === 'save-srs-intervals') {
+    const input = document.getElementById('srs-intervals-input');
+    const parsed = parseSrsIntervals(input?.value || '');
+    store.updateSettings({ srsIntervals: parsed });
+    showToast(`已儲存間隔排程：${parsed.join(' → ')} 天`, 'ok');
+    render();
+    return;
+  }
+
+  if (action === 'set-fuzzy-delay') {
+    const mode = target.dataset.val === '1d' ? '1d' : '10m';
+    store.updateSettings({ fuzzyDelayMode: mode });
+    showToast(
+      mode === '1d' ? '已設為「不熟：隔天複習＋本輪重出」' : '已設為「不熟：10 分鐘後＋本輪重出」',
+      'ok'
+    );
     render();
     return;
   }
@@ -743,15 +1187,15 @@ mainEl.addEventListener('click', async (e) => {
   }
 
   if (action === 'reset-all-mastered') {
-    if (!confirm('確定要將全部已畢業題目重新加入刷題（連對次數歸零）嗎？')) return;
+    if (!confirm('確定要將全部已掌握題目重新加入刷題（連對與排程歸零）嗎？')) return;
     const n = store.resetMastered();
-    showToast(n > 0 ? `已重設 ${n} 題已畢業題目` : '目前沒有已畢業題目', 'ok');
+    showToast(n > 0 ? `已重設 ${n} 題已掌握題目` : '目前沒有已掌握題目', 'ok');
     render();
     return;
   }
 
   if (action === 'reset-all-progress') {
-    if (!confirm('警告：這會清空所有題目的連對次數、畢業狀態與錯題紀錄（題目本身會保留）。確定繼續嗎？')) return;
+    if (!confirm('警告：這會清空所有題目的連對次數、遺忘曲線排程與錯題紀錄（題目本身會保留）。確定繼續嗎？')) return;
     store.resetAllProgress();
     showToast('已清空所有作答進度', 'ok');
     render();
@@ -776,8 +1220,18 @@ mainEl.addEventListener('input', (e) => {
     return;
   }
 
+  if (e.target.id === 'flag-reason-input') {
+    if (state.session) {
+      state.session.flagReasonDraft = e.target.value;
+    }
+    return;
+  }
+
   if (e.target.id === 'json-paste-area') {
     state.bankState.pasteText = e.target.value;
+    if (state.bankState.importPreview) {
+      state.bankState.importPreview = null;
+    }
     return;
   }
 
@@ -795,20 +1249,53 @@ mainEl.addEventListener('input', (e) => {
 });
 
 mainEl.addEventListener('change', (e) => {
+  if (e.target.id === 'free-practice-toggle') {
+    state.homeFilters.freePractice = e.target.checked;
+    render();
+    return;
+  }
+
+  if (e.target.id === 'show-multi-count-toggle') {
+    store.updateSettings({ showMultiSelectCount: e.target.checked });
+    showToast(
+      e.target.checked ? '已開啟複選題「應選 X 項」提示' : '已關閉應選數量提示（保留盲測感）',
+      'ok'
+    );
+    render();
+    return;
+  }
+
   if (e.target.id === 'gemini-prompt-toggle') {
     store.updateSettings({ includeGeminiPrompt: e.target.checked });
     return;
   }
+
+  if (e.target.id === 'import-sync-subject-toggle') {
+    state.bankState.syncSubject = e.target.checked;
+    if (state.bankState.importPreview) recomputeImportPreview();
+    render();
+    return;
+  }
+
+  if (e.target.id === 'import-skip-warned-toggle') {
+    state.bankState.skipWarned = e.target.checked;
+    if (state.bankState.importPreview) recomputeImportPreview();
+    render();
+    return;
+  }
+
   if (e.target.id === 'bank-subject-select') {
     state.bankState.subject = e.target.value;
     render();
     return;
   }
+
   if (e.target.id === 'bank-type-select') {
     state.bankState.type = e.target.value;
     render();
     return;
   }
+
   if (e.target.id === 'json-file-input') {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -841,16 +1328,20 @@ function handleUploadedJsonFile(file) {
   const reader = new FileReader();
   reader.onload = () => {
     const text = String(reader.result || '');
-    const res = store.importQuestionsFromJson(text);
-    state.bankState.lastImportResult = res;
-    if (res.ok && res.added + res.updated > 0) {
-      showToast(`從 ${file.name} 匯入：新增 ${res.added} 題、更新 ${res.updated} 題`, 'ok');
-      render();
-      runSync({ silent: true });
+    state.bankState.pasteText = text;
+    state.bankState.previewFileName = file.name;
+    const analysis = store.analyzeImportJson(text, {
+      syncSubject: state.bankState.syncSubject,
+      syncScopeMode: state.bankState.syncScopeMode,
+      skipWarned: state.bankState.skipWarned
+    });
+    state.bankState.importPreview = analysis;
+    if (!analysis.ok) {
+      showToast(analysis.error, 'err');
     } else {
-      showToast(res.ok ? '檔案中沒有可匯入的有效題目' : res.error, 'err');
-      render();
+      showToast(`已載入 ${file.name}，請檢視差異預覽後確認匯入`, 'ok');
     }
+    render();
   };
   reader.readAsText(file, 'utf-8');
 }
@@ -858,6 +1349,18 @@ function handleUploadedJsonFile(file) {
 // Keyboard Shortcuts for Desktop / Tablet External Keyboard
 document.addEventListener('keydown', (e) => {
   if (state.tab !== 'quiz' || !state.session || state.session.finished) return;
+
+  if (e.key === 'Escape') {
+    if (state.session.flagDialogOpen || state.session.menuOpen) {
+      state.session.flagDialogOpen = false;
+      state.session.menuOpen = false;
+      render();
+      return;
+    }
+  }
+
+  if (state.session.flagDialogOpen) return;
+
   const item = state.session.queue[state.session.index];
   const q = store.getQuestion(item.id);
   if (!q) return;
@@ -880,16 +1383,44 @@ document.addEventListener('keydown', (e) => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
 
   if (q.type === 'mcq' && !state.session.cardState.revealed) {
-    const keyMap = { a: 0, b: 1, c: 2, d: 3, '1': 0, '2': 1, '3': 2, '4': 3 };
+    const isMulti = isMultiSelectMcq(q);
+    if (isMulti && e.key === 'Enter') {
+      const submitBtn = mainEl.querySelector('[data-action="mcq-multi-submit"]');
+      if (submitBtn && !submitBtn.disabled) {
+        e.preventDefault();
+        submitBtn.click();
+      }
+      return;
+    }
+    const keyMap = { a: 0, b: 1, c: 2, d: 3, e: 4, f: 5, '1': 0, '2': 1, '3': 2, '4': 3, '5': 4, '6': 5 };
     const k = e.key.toLowerCase();
     if (k in keyMap && keyMap[k] < (q.options || []).length) {
       e.preventDefault();
-      mainEl.querySelector(`[data-action="mcq-select"][data-index="${keyMap[k]}"]`)?.click();
+      const selector = isMulti
+        ? `[data-action="mcq-multi-toggle"][data-index="${keyMap[k]}"]`
+        : `[data-action="mcq-select"][data-index="${keyMap[k]}"]`;
+      mainEl.querySelector(selector)?.click();
     }
   } else if (q.type === 'qa' && !state.session.cardState.revealed && e.code === 'Space') {
     e.preventDefault();
     state.session.cardState.revealed = true;
     render();
+  }
+});
+
+// Background auto-sync on visibilitychange (tab hidden / app backgrounded)
+document.addEventListener('visibilitychange', () => {
+  if (!store.settings.gasUrl || !navigator.onLine) return;
+  const pending = store.meta.pendingChanges || 0;
+  if (document.visibilityState === 'hidden' && pending > 0) {
+    state.sync.answersSinceSync = 0;
+    runSync({ silent: true, keepalive: true });
+  } else if (
+    document.visibilityState === 'visible' &&
+    pending > 0 &&
+    Date.now() - state.sync.lastBgAttemptAt > 10000
+  ) {
+    runSync({ silent: true });
   }
 });
 
