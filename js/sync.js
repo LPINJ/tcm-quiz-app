@@ -1,23 +1,6 @@
 // Bidirectional Google Apps Script Web App sync + per-record updatedAt Last-Write-Wins merge
 
-import { createEmptyProgress, normalizeQuestionRecord } from './store.js';
-
-function normalizeProgressRecord(raw) {
-  if (!raw || !raw.id) return null;
-  const id = String(raw.id).trim();
-  if (!id) return null;
-  return {
-    ...createEmptyProgress(id),
-    streak: Number(raw.streak) || 0,
-    status: raw.status === 'mastered' ? 'mastered' : 'learning',
-    unfamiliar: Boolean(raw.unfamiliar),
-    isWrong: Boolean(raw.isWrong),
-    wrongCount: Number(raw.wrongCount) || 0,
-    attempts: Number(raw.attempts) || 0,
-    lastReviewedAt: Number(raw.lastReviewedAt) || 0,
-    updatedAt: Number(raw.updatedAt) || 0
-  };
-}
+import { normalizeProgressRecord, normalizeQuestionRecord } from './store.js';
 
 /**
  * Merge local and remote datasets at the individual record level using updatedAt (LWW).
@@ -54,7 +37,7 @@ export function mergeDatasets(localQuestionsMap, localProgressMap, remoteQuestio
   return { mergedQuestions, mergedProgress };
 }
 
-async function postToGas(gasUrl, payload) {
+async function postToGas(gasUrl, payload, { keepalive = false } = {}) {
   const url = String(gasUrl || '').trim();
   if (!url) {
     throw new Error('尚未設定 Google Apps Script Web App URL');
@@ -63,13 +46,21 @@ async function postToGas(gasUrl, payload) {
     throw new Error('URL 格式不正確，應以 https://script.google.com/macros/s/ 開頭');
   }
 
-  // Use text/plain to bypass browser CORS preflight (OPTIONS) which GAS Web Apps do not serve
-  const res = await fetch(url, {
+  const body = JSON.stringify(payload);
+  // Browsers enforce a ~64 KB limit for fetch keepalive bodies
+  const byteSize = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(body).length : body.length;
+  const fetchInit = {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     redirect: 'follow',
-    body: JSON.stringify(payload)
-  });
+    body
+  };
+  if (keepalive && byteSize <= 60000) {
+    fetchInit.keepalive = true;
+  }
+
+  // Use text/plain to bypass browser CORS preflight (OPTIONS) which GAS Web Apps do not serve
+  const res = await fetch(url, fetchInit);
 
   if (!res.ok) {
     throw new Error(`同步請求失敗（HTTP ${res.status}）`);
@@ -96,7 +87,7 @@ export async function testGasConnection(gasUrl, syncToken = '') {
   });
 }
 
-export async function syncWithGas(store) {
+export async function syncWithGas(store, { keepalive = false } = {}) {
   const { gasUrl, syncToken } = store.settings;
   if (!gasUrl || !gasUrl.trim()) {
     return { skipped: true, reason: 'no_url' };
@@ -105,14 +96,21 @@ export async function syncWithGas(store) {
     return { skipped: true, reason: 'offline' };
   }
 
+  const pendingSnapshot = store.meta.pendingChanges || 0;
+  const allQuestions = Object.values(store.questions);
+  const allProgress = Object.values(store.progress).map((p) => normalizeProgressRecord(p)).filter(Boolean);
+
   const payload = {
     action: 'sync',
     token: String(syncToken || '').trim(),
-    questions: Object.values(store.questions),
-    progress: Object.values(store.progress)
+    questions: allQuestions,
+    progress: allProgress,
+    archivedIds: allQuestions.filter((q) => q && q.archived && !q.deleted).map((q) => q.id),
+    deletedIds: allQuestions.filter((q) => q && q.deleted).map((q) => q.id)
   };
 
-  const remote = await postToGas(gasUrl, payload);
+  const remote = await postToGas(gasUrl, payload, { keepalive });
+  // Merge against the LATEST store state (in case answers were saved while fetch was in flight)
   const { mergedQuestions, mergedProgress } = mergeDatasets(
     store.questions,
     store.progress,
@@ -120,10 +118,11 @@ export async function syncWithGas(store) {
     remote.progress || []
   );
 
-  store.applyMergedSyncResult(mergedQuestions, mergedProgress);
+  store.applyMergedSyncResult(mergedQuestions, mergedProgress, pendingSnapshot);
   return {
     ok: true,
-    questionCount: Object.values(mergedQuestions).filter((q) => !q.deleted).length,
+    questionCount: Object.values(mergedQuestions).filter((q) => q && !q.deleted && !q.archived).length,
+    archivedCount: Object.values(mergedQuestions).filter((q) => q && !q.deleted && q.archived).length,
     progressCount: Object.keys(mergedProgress).length,
     serverTime: remote.serverTime || Date.now()
   };

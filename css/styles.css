@@ -1360,3 +1360,534 @@ body.quiz-focus-mode .toast-container {
     display: block;
   }
 }
+
+/* ============================================================
+   SRS Enhancements, Subject Cards, Quick Menu, Import Preview
+   ============================================================ */
+.stat-num.warn {
+  color: var(--warn-text);
+}
+
+.pill-sm {
+  min-height: 32px;
+  padding: 4px 11px;
+  font-size: 12.5px;
+}
+
+/* Free-practice toggle card & switch */
+.toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.toggle-card.is-on {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.toggle-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.toggle-card-copy strong {
+  font-size: 14px;
+  color: var(--text);
+}
+
+.toggle-card-copy span {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.toggle-card.is-on .toggle-card-copy strong,
+.toggle-card.is-on .toggle-card-copy span {
+  color: var(--warn-text);
+}
+
+.switch-control {
+  position: relative;
+  display: inline-block;
+  width: 46px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.switch-control input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+
+.switch-slider {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-full);
+  background: var(--border-strong);
+  transition: background-color 0.18s ease;
+}
+
+.switch-slider::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  transition: transform 0.18s ease;
+}
+
+.switch-control input:checked + .switch-slider {
+  background: var(--primary);
+}
+
+.switch-control input:checked + .switch-slider::before {
+  transform: translateX(20px);
+}
+
+/* Subject SRS Cards */
+.subject-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.subject-card {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.subject-card:hover {
+  background: var(--surface-tint);
+}
+
+.subject-card.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-fg);
+}
+
+.subject-card.is-partial {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.subject-card-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.subject-card-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.subject-card-total {
+  font-size: 11.5px;
+  opacity: 0.78;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.subject-card-srs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.subject-card-srs strong {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+.subject-card.active .subject-card-srs,
+.subject-card.active .subject-card-srs strong {
+  color: var(--primary-fg);
+  opacity: 0.92;
+}
+
+.subject-card.is-partial .subject-card-srs,
+.subject-card.is-partial .subject-card-srs strong {
+  color: var(--warn-text);
+}
+
+/* Quiz Card Low-Distraction Overflow Menu */
+.card-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.btn-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.btn-icon:hover,
+.btn-icon.active {
+  background: var(--surface-tint);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.card-menu-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 176px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.card-menu-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.card-menu-item:hover {
+  background: var(--surface-tint);
+}
+
+.card-menu-item.is-danger {
+  color: var(--err-text);
+}
+
+.card-menu-item.is-danger:hover {
+  background: var(--err-bg);
+}
+
+/* Flag Reason Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(34, 32, 28, 0.36);
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.modal-card {
+  width: min(100%, 440px);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  box-shadow: var(--shadow-sm);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 15.5px;
+}
+
+/* Import Diff Preview & Warnings */
+.import-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  text-align: center;
+}
+
+@media (max-width: 440px) {
+  .import-summary-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+.import-preview-card {
+  border-color: var(--border-strong);
+}
+
+.import-preview-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sync-scope-row {
+  padding: 6px 0 0 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.warning-box {
+  padding: 12px 13px;
+  border-radius: var(--radius-md);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+}
+
+.warning-box-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.archive-preview-box {
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+.import-details {
+  font-size: 13px;
+}
+
+.import-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 4px 0;
+  user-select: none;
+}
+
+.import-detail-list {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.import-stem-preview {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+/* Flagged List Management */
+.flagged-toolbar {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flag-reason-banner {
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-text);
+  font-size: 13px;
+}
+
+/* Interactive Toast with Undo Action */
+.toast.has-action {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 9px 12px 9px 16px;
+}
+
+.toast-action-btn {
+  border: 1px solid rgba(255, 253, 248, 0.45);
+  background: rgba(255, 253, 248, 0.16);
+  color: #FFFDF8;
+  border-radius: var(--radius-full);
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toast-action-btn:hover {
+  background: rgba(255, 253, 248, 0.28);
+}
+
+/* ============================================================
+   Multi-Select MCQ (Checkboxes, Checked, 3-State Feedback)
+   ============================================================ */
+.tag-multi {
+  background: #EAEFF5;
+  color: #264663;
+}
+
+.mcq-multi-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+
+.mcq-opt-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.mcq-opt-multi {
+  align-items: center;
+}
+
+.mcq-checkbox {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--primary-fg);
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.mcq-opt-multi.is-checked {
+  background: var(--surface-tint);
+  border-color: var(--primary);
+  border-width: 1.5px;
+  font-weight: 600;
+}
+
+.mcq-opt-multi.is-checked .mcq-checkbox {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--primary-fg);
+}
+
+.mcq-opt-multi.is-checked .mcq-key {
+  background: var(--primary);
+  color: var(--primary-fg);
+}
+
+.mcq-opt-multi.is-correct .mcq-checkbox {
+  background: var(--ok-text);
+  border-color: var(--ok-text);
+  color: #FFFDF8;
+}
+
+.mcq-opt-multi.is-wrong .mcq-checkbox {
+  background: var(--err-text);
+  border-color: var(--err-text);
+  color: #FFFDF8;
+}
+
+.mcq-opt.is-missed {
+  background: var(--warn-bg);
+  border: 1.5px dashed var(--warn-text);
+  color: var(--warn-text);
+  font-weight: 600;
+}
+
+.mcq-opt.is-missed .mcq-checkbox {
+  background: transparent;
+  border: 1.5px dashed var(--warn-text);
+  color: var(--warn-text);
+}
+
+.mcq-opt.is-missed .mcq-key {
+  background: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.mcq-state-tag {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.mcq-state-tag.ok {
+  background: rgba(33, 87, 50, 0.12);
+  color: var(--ok-text);
+}
+
+.mcq-state-tag.warn {
+  background: rgba(138, 79, 8, 0.14);
+  color: var(--warn-text);
+}
+
+.mcq-state-tag.err {
+  background: rgba(152, 43, 43, 0.12);
+  color: var(--err-text);
+}
