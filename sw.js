@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tcm-quiz-app-v3';
+const CACHE_NAME = 'tcm-quiz-app-v5';
 const APP_SHELL = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const APP_SHELL = [
   './css/styles.css',
   './js/app.js',
   './js/store.js',
+  './js/image.js',
   './js/engine.js',
   './js/sync.js',
   './js/export.js',

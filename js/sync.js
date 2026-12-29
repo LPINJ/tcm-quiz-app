@@ -1,10 +1,47 @@
-// Bidirectional Google Apps Script Web App sync + per-record updatedAt Last-Write-Wins merge
+// Bidirectional Google Apps Script Web App sync + per-record updatedAt LWW merge with structural integrity guard
 
-import { normalizeProgressRecord, normalizeQuestionRecord } from './store.js';
+import { isQuestionStructurallyComplete, normalizeProgressRecord, normalizeQuestionRecord } from './store.js';
+
+/**
+ * Merge two normalized question records using updatedAt LWW while guarding against
+ * empty-array poisoning (e.g. an mcq with `options: []` or match with `pairs: []`
+ * overwriting an intact record). Tombstones (`deleted: true`) always follow LWW.
+ */
+export function mergeQuestionRecord(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const incTs = Number(incoming.updatedAt) || 0;
+  const exTs = Number(existing.updatedAt) || 0;
+  const preferIncoming = incTs >= exTs;
+  const winner = preferIncoming ? incoming : existing;
+  const loser = preferIncoming ? existing : incoming;
+
+  // Permanent deletion tombstones always obey LWW updatedAt
+  if (winner.deleted || loser.deleted) {
+    return winner;
+  }
+
+  // Self-healing anti-poisoning guard: never let a malformed non-deleted record wipe
+  // intact options / blanks / pairs from the other copy.
+  if (!isQuestionStructurallyComplete(winner) && isQuestionStructurallyComplete(loser)) {
+    return {
+      ...winner,
+      question: winner.question || loser.question,
+      options: loser.options?.length ? loser.options : winner.options,
+      blanks: loser.blanks?.length ? loser.blanks : winner.blanks,
+      pairs: loser.pairs?.length ? loser.pairs : winner.pairs,
+      answer: winner.answer || loser.answer
+    };
+  }
+
+  return winner;
+}
 
 /**
  * Merge local and remote datasets at the individual record level using updatedAt (LWW).
- * Ties prefer remote so devices converge deterministically.
+ * Ties prefer remote so devices converge deterministically, while protecting intact
+ * options/blanks/pairs against empty-array corruption.
  */
 export function mergeDatasets(localQuestionsMap, localProgressMap, remoteQuestionsArr = [], remoteProgressArr = []) {
   const mergedQuestions = {};
@@ -14,10 +51,7 @@ export function mergeDatasets(localQuestionsMap, localProgressMap, remoteQuestio
   for (const rawQ of remoteQuestionsArr || []) {
     if (!rawQ || !rawQ.id) continue;
     const rq = normalizeQuestionRecord(rawQ, rawQ.updatedAt);
-    const lq = mergedQuestions[rq.id];
-    if (!lq || (rq.updatedAt || 0) >= (lq.updatedAt || 0)) {
-      mergedQuestions[rq.id] = rq;
-    }
+    mergedQuestions[rq.id] = mergeQuestionRecord(mergedQuestions[rq.id], rq);
   }
 
   const mergedProgress = {};
@@ -123,7 +157,51 @@ export async function syncWithGas(store, { keepalive = false } = {}) {
     ok: true,
     questionCount: Object.values(mergedQuestions).filter((q) => q && !q.deleted && !q.archived).length,
     archivedCount: Object.values(mergedQuestions).filter((q) => q && !q.deleted && q.archived).length,
-    progressCount: Object.keys(mergedProgress).length,
+    progressCount: Object.values(mergedProgress).filter((p) => p && !p.deleted).length,
     serverTime: remote.serverTime || Date.now()
   };
+}
+
+export async function purgeTombstonesWithGas(store) {
+  const { gasUrl, syncToken } = store.settings;
+  if (!gasUrl || !gasUrl.trim()) {
+    const local = store.purgeDeletedTombstonesLocal();
+    return { ok: true, localOnly: true, ...local };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('目前為離線狀態，無法清理雲端試算表墓碑列');
+  }
+
+  const remote = await postToGas(gasUrl, {
+    action: 'purgeTombstones',
+    token: String(syncToken || '').trim()
+  });
+  const local = store.purgeDeletedTombstonesLocal();
+  return {
+    ok: true,
+    localOnly: false,
+    purgedQuestions: Number(remote.purgedQuestions) || 0,
+    purgedProgress: Number(remote.purgedProgress) || 0,
+    localPurgedQuestions: local.purgedQuestions,
+    localPurgedProgress: local.purgedProgress,
+    serverTime: remote.serverTime || Date.now()
+  };
+}
+
+export async function uploadImageToGas(store, { base64Data, mimeType, fileName }) {
+  const { gasUrl, syncToken } = store.settings;
+  if (!gasUrl || !gasUrl.trim()) {
+    throw new Error('請先在「設定」頁填妥 Google Apps Script 同步網址，才能直接上傳圖片到 Google Drive');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('目前為離線狀態，無法上傳圖片至 Google Drive');
+  }
+
+  return postToGas(gasUrl, {
+    action: 'uploadImage',
+    token: String(syncToken || '').trim(),
+    base64Data,
+    mimeType,
+    fileName
+  });
 }

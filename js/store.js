@@ -1,5 +1,7 @@
 // LocalStorage persistence, 4-type JSON validation/import, and optional demo dataset
 
+import { normalizeImageEntries, validateImageFieldGroup, validateImageUrl } from './image.js';
+
 const KEYS = {
   questions: 'tcm_quiz_questions_v1',
   progress: 'tcm_quiz_progress_v1',
@@ -151,6 +153,43 @@ function getSubjectGroup(subject = '') {
   return idx === -1 ? full || '未分類' : full.slice(0, idx).trim() || '未分類';
 }
 
+/**
+ * Robustly parse array fields (`options`, `blanks`, `pairs`, etc.) coming from JSON imports,
+ * Google Sheets cells, or legacy/double-encoded GAS payloads so valid arrays are never silently
+ * dropped to `[]` by a naive `Array.isArray()` check.
+ */
+export function parseJsonArrayField(rawVal) {
+  if (Array.isArray(rawVal)) return rawVal;
+  if (rawVal === undefined || rawVal === null || rawVal === '') return [];
+  let cur = rawVal;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (Array.isArray(cur)) return cur;
+    if (typeof cur !== 'string') return [];
+    const trimmed = cur.trim();
+    if (!trimmed) return [];
+    try {
+      cur = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(cur) ? cur : [];
+}
+
+/**
+ * Check whether a question record has its required structural array fields intact.
+ * Tombstoned (`deleted: true`) records are always considered valid so permanent deletion is never blocked.
+ */
+export function isQuestionStructurallyComplete(q) {
+  if (!q || typeof q !== 'object') return false;
+  if (q.deleted) return true;
+  const type = String(q.type || '').trim().toLowerCase();
+  if (type === 'mcq') return Array.isArray(q.options) && q.options.length >= 2;
+  if (type === 'fill') return Array.isArray(q.blanks) && q.blanks.length >= 1;
+  if (type === 'match') return Array.isArray(q.pairs) && q.pairs.length >= 2;
+  return true;
+}
+
 export function createEmptyProgress(id) {
   return {
     id,
@@ -163,6 +202,7 @@ export function createEmptyProgress(id) {
     lastReviewedAt: 0,
     nextReviewAt: '',
     intervalDays: 0,
+    deleted: false,
     updatedAt: 0
   };
 }
@@ -172,6 +212,7 @@ export function normalizeProgressRecord(raw) {
   const id = String(raw.id).trim();
   if (!id) return null;
   const rawInterval = Number(raw.intervalDays);
+  const isDeleted = raw.deleted === true || raw.deleted === 'true' || raw.deleted === 'TRUE' || raw.deleted === 1;
   return {
     ...createEmptyProgress(id),
     streak: Number(raw.streak) || 0,
@@ -183,6 +224,7 @@ export function normalizeProgressRecord(raw) {
     lastReviewedAt: Number(raw.lastReviewedAt) || 0,
     nextReviewAt: normalizeNextReviewAt(raw.nextReviewAt),
     intervalDays: Number.isFinite(rawInterval) && rawInterval >= 0 ? rawInterval : 0,
+    deleted: isDeleted,
     updatedAt: Number(raw.updatedAt) || 0
   };
 }
@@ -195,22 +237,51 @@ export function normalizeQuestionRecord(raw, now = Date.now()) {
       : raw.answer !== undefined && raw.answer !== null
         ? String(raw.answer).trim()
         : '';
+
+  const rawOptions = parseJsonArrayField(raw.options ?? raw.optionsJson ?? raw.options_json);
+  const rawBlanks = parseJsonArrayField(raw.blanks ?? raw.blanksJson ?? raw.blanks_json);
+  const rawPairs = parseJsonArrayField(raw.pairs ?? raw.pairsJson ?? raw.pairs_json);
+  const rawImages = raw.images !== undefined ? parseJsonArrayField(raw.images) : raw.imagesJson !== undefined ? parseJsonArrayField(raw.imagesJson) : undefined;
+  const rawExpImages =
+    raw.explanationImages !== undefined
+      ? parseJsonArrayField(raw.explanationImages)
+      : raw.explanationImagesJson !== undefined
+        ? parseJsonArrayField(raw.explanationImagesJson)
+        : undefined;
+
+  const images = normalizeImageEntries(
+    [raw.image, rawImages !== undefined ? rawImages : raw.images],
+    raw.imageCaption ?? raw.image_caption
+  );
+  const explanationImages = normalizeImageEntries(
+    [
+      raw.explanation_image,
+      raw.explanation_images,
+      raw.explanationImage,
+      rawExpImages !== undefined ? rawExpImages : raw.explanationImages
+    ],
+    raw.explanationImageCaption ?? raw.explanation_image_caption
+  );
+
   const base = {
     id: String(raw.id || '').trim(),
     subject: String(raw.subject || '').trim(),
     type,
     question: String(raw.question || '').trim(),
-    options: Array.isArray(raw.options) ? raw.options.map((o) => String(o)) : [],
+    options: rawOptions.map((o) => String(o)).filter((o) => o.trim().length > 0),
     answer: normalizedAnswer,
-    blanks: Array.isArray(raw.blanks) ? raw.blanks.map((b) => String(b).trim()) : [],
-    pairs: Array.isArray(raw.pairs)
-      ? raw.pairs.map((p) => ({
-          left: String(p?.left || '').trim(),
-          right: String(p?.right || '').trim()
-        }))
-      : [],
+    blanks: rawBlanks.map((b) => String(b).trim()).filter((b) => b.length > 0),
+    pairs: rawPairs
+      .filter((p) => p && typeof p === 'object')
+      .map((p) => ({
+        left: String(p.left || '').trim(),
+        right: String(p.right || '').trim()
+      }))
+      .filter((p) => p.left || p.right),
     explanation: raw.explanation !== undefined && raw.explanation !== null ? String(raw.explanation).trim() : '',
     mnemonic: raw.mnemonic !== undefined && raw.mnemonic !== null ? String(raw.mnemonic).trim() : '',
+    images,
+    explanationImages,
     isDemo: Boolean(raw.isDemo),
     deleted: Boolean(raw.deleted),
     archived: Boolean(raw.archived),
@@ -268,6 +339,18 @@ export function validateQuestionItem(item, index) {
       return `配對題 ${id} 的 pairs 須至少包含 2 組有效的 { left, right }`;
     }
   }
+
+  // Strict hard validation for optional stem & explanation image fields
+  const stemImgErr = validateImageFieldGroup([item.image, item.images], '題幹圖片 (image/images)', id);
+  if (stemImgErr) return stemImgErr;
+
+  const expImgErr = validateImageFieldGroup(
+    [item.explanation_image, item.explanation_images, item.explanationImage, item.explanationImages],
+    '解析圖片 (explanation_image)',
+    id
+  );
+  if (expImgErr) return expImgErr;
+
   return null;
 }
 
@@ -398,6 +481,10 @@ export class QuizStore {
     return this.getActiveQuestions().filter((q) => Boolean(q.flagged));
   }
 
+  getMalformedActiveQuestions() {
+    return this.getActiveQuestions().filter((q) => !isQuestionStructurallyComplete(q));
+  }
+
   hasDemoQuestions() {
     return this.getActiveQuestions().some((q) => q.isDemo);
   }
@@ -415,7 +502,9 @@ export class QuizStore {
   getProgress(id) {
     const raw = this.progress[id];
     if (!raw) return createEmptyProgress(id);
-    return normalizeProgressRecord({ ...raw, id }) || createEmptyProgress(id);
+    const norm = normalizeProgressRecord({ ...raw, id });
+    if (!norm || norm.deleted) return createEmptyProgress(id);
+    return norm;
   }
 
   saveProgress(progressRecord) {
@@ -423,6 +512,7 @@ export class QuizStore {
     const norm = normalizeProgressRecord({
       ...createEmptyProgress(progressRecord.id),
       ...progressRecord,
+      deleted: false,
       updatedAt: progressRecord.updatedAt || now
     });
     if (!norm) return;
@@ -452,72 +542,221 @@ export class QuizStore {
         now
       );
       this.questions[normalized.id] = normalized;
+      if (this.progress[normalized.id]?.deleted) {
+        this.progress[normalized.id] = { ...createEmptyProgress(normalized.id), deleted: false, updatedAt: now };
+      }
       count += 1;
     }
     safeWrite(KEYS.questions, this.questions);
+    safeWrite(KEYS.progress, this.progress);
     this._bumpPending(count);
     return count;
   }
 
   clearDemoQuestions() {
-    const now = Date.now();
-    let removed = 0;
-    for (const q of Object.values(this.questions)) {
-      if (q && q.isDemo && !q.deleted) {
-        this.questions[q.id] = { ...q, deleted: true, updatedAt: now };
-        removed += 1;
-      }
-    }
-    if (removed > 0) {
-      safeWrite(KEYS.questions, this.questions);
-      this._bumpPending(removed);
-    }
-    return removed;
+    const demoIds = Object.values(this.questions)
+      .filter((q) => q && q.isDemo && !q.deleted)
+      .map((q) => q.id);
+    return this.deleteQuestionsByIds(demoIds).count;
   }
 
   archiveQuestion(id) {
-    const q = this.questions[id];
-    if (!q || q.deleted || q.archived) return false;
-    this.questions[id] = { ...q, archived: true, updatedAt: Date.now() };
-    safeWrite(KEYS.questions, this.questions);
-    this._bumpPending(1);
-    return true;
+    return this.archiveQuestionsByIds([id]).count > 0;
+  }
+
+  archiveQuestionsByIds(ids = []) {
+    const now = Date.now();
+    const archivedIds = [];
+    const seen = new Set();
+    for (const rawId of ids || []) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const q = this.questions[id];
+      if (!q || q.deleted || q.archived) continue;
+      const nextTs = Math.max(now, (Number(q.updatedAt) || 0) + 1);
+      this.questions[id] = { ...q, archived: true, updatedAt: nextTs };
+      archivedIds.push(id);
+    }
+    if (archivedIds.length > 0) {
+      safeWrite(KEYS.questions, this.questions);
+      this._bumpPending(archivedIds.length);
+    }
+    return { count: archivedIds.length, ids: archivedIds };
   }
 
   restoreQuestion(id) {
-    const q = this.questions[id];
-    if (!q) return false;
-    if (!q.archived && !q.deleted) return false;
-    this.questions[id] = { ...q, archived: false, deleted: false, updatedAt: Date.now() };
-    safeWrite(KEYS.questions, this.questions);
-    this._bumpPending(1);
-    return true;
+    return this.restoreQuestionsByIds([id]).count > 0;
+  }
+
+  restoreQuestionsByIds(ids = []) {
+    const now = Date.now();
+    const restoredIds = [];
+    const seen = new Set();
+    for (const rawId of ids || []) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const q = this.questions[id];
+      if (!q || (!q.archived && !q.deleted)) continue;
+      const nextTs = Math.max(now, (Number(q.updatedAt) || 0) + 1);
+      this.questions[id] = { ...q, archived: false, deleted: false, updatedAt: nextTs };
+      restoredIds.push(id);
+    }
+    if (restoredIds.length > 0) {
+      safeWrite(KEYS.questions, this.questions);
+      this._bumpPending(restoredIds.length);
+    }
+    return { count: restoredIds.length, ids: restoredIds };
   }
 
   setQuestionFlag(id, flagged, flagReason = '') {
     const q = this.questions[id];
     if (!q || q.deleted) return null;
     const now = Date.now();
+    const nextTs = Math.max(now, (Number(q.updatedAt) || 0) + 1);
     const isFlagged = Boolean(flagged);
     this.questions[id] = {
       ...q,
       flagged: isFlagged,
       flagReason: isFlagged ? String(flagReason || '').trim() : '',
       flaggedAt: isFlagged ? now : 0,
-      updatedAt: now
+      updatedAt: nextTs
     };
     safeWrite(KEYS.questions, this.questions);
     this._bumpPending(1);
     return this.questions[id];
   }
 
-  deleteQuestion(id) {
+  addQuestionImage(id, target, { url, caption = '' } = {}) {
+    const q = this.questions[id];
+    if (!q || q.deleted) return { ok: false, error: '找不到指定題目' };
+    const err = validateImageUrl(url);
+    if (err) return { ok: false, error: err };
+    const field = target === 'explanation' ? 'explanationImages' : 'images';
+    const current = Array.isArray(q[field]) ? q[field] : [];
+    const nextList = normalizeImageEntries([current, { url, caption }]);
+    this.questions[id] = {
+      ...q,
+      [field]: nextList,
+      updatedAt: Math.max(Date.now(), (Number(q.updatedAt) || 0) + 1)
+    };
+    safeWrite(KEYS.questions, this.questions);
+    this._bumpPending(1);
+    return { ok: true, question: this.questions[id] };
+  }
+
+  removeQuestionImage(id, target, index) {
     const q = this.questions[id];
     if (!q || q.deleted) return false;
-    this.questions[id] = { ...q, deleted: true, updatedAt: Date.now() };
+    const field = target === 'explanation' ? 'explanationImages' : 'images';
+    const current = Array.isArray(q[field]) ? [...q[field]] : [];
+    if (index < 0 || index >= current.length) return false;
+    current.splice(index, 1);
+    this.questions[id] = {
+      ...q,
+      [field]: current,
+      updatedAt: Math.max(Date.now(), (Number(q.updatedAt) || 0) + 1)
+    };
     safeWrite(KEYS.questions, this.questions);
     this._bumpPending(1);
     return true;
+  }
+
+  /**
+   * Permanently delete one or more questions using dual-table lightweight tombstones
+   * (`Questions.deleted = true` with stripped payload + `Progress.deleted = true`) so offline
+   * devices cannot resurrect deleted items or leave orphan progress rows.
+   * Never touches or deletes original Google Drive image files.
+   */
+  deleteQuestionsByIds(ids = []) {
+    const now = Date.now();
+    const deletedIds = [];
+    let deletedProgressCount = 0;
+    const seen = new Set();
+
+    for (const rawId of ids || []) {
+      const id = String(rawId || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const q = this.questions[id];
+      if (!q || q.deleted) continue;
+
+      const nextQTs = Math.max(now, (Number(q.updatedAt) || 0) + 1);
+      // Write lightweight tombstone (clears heavy stem/options/blanks/pairs/images; never touches Drive files)
+      this.questions[id] = {
+        id: q.id,
+        subject: q.subject || '',
+        type: q.type || '',
+        question: '',
+        options: [],
+        answer: '',
+        blanks: [],
+        pairs: [],
+        explanation: '',
+        mnemonic: '',
+        images: [],
+        explanationImages: [],
+        isDemo: Boolean(q.isDemo),
+        deleted: true,
+        archived: true,
+        flagged: false,
+        flagReason: '',
+        flaggedAt: 0,
+        updatedAt: nextQTs
+      };
+      deletedIds.push(id);
+
+      const p = this.progress[id];
+      if (p && !p.deleted) {
+        const nextPTs = Math.max(now, (Number(p.updatedAt) || 0) + 1);
+        this.progress[id] = {
+          ...createEmptyProgress(id),
+          deleted: true,
+          updatedAt: nextPTs
+        };
+        deletedProgressCount += 1;
+      }
+    }
+
+    if (deletedIds.length > 0) {
+      safeWrite(KEYS.questions, this.questions);
+      if (deletedProgressCount > 0) {
+        safeWrite(KEYS.progress, this.progress);
+      }
+      this._bumpPending(deletedIds.length);
+    }
+    return { count: deletedIds.length, progressCount: deletedProgressCount, ids: deletedIds };
+  }
+
+  deleteQuestion(id) {
+    return this.deleteQuestionsByIds([id]).count > 0;
+  }
+
+  getTombstoneCounts() {
+    const questions = Object.values(this.questions).filter((q) => q && q.deleted).length;
+    const progress = Object.values(this.progress).filter((p) => p && p.deleted).length;
+    return { questions, progress, total: questions + progress };
+  }
+
+  purgeDeletedTombstonesLocal() {
+    let purgedQuestions = 0;
+    let purgedProgress = 0;
+    for (const [id, q] of Object.entries(this.questions)) {
+      if (q && q.deleted) {
+        delete this.questions[id];
+        purgedQuestions += 1;
+      }
+    }
+    for (const [id, p] of Object.entries(this.progress)) {
+      if (p && p.deleted) {
+        delete this.progress[id];
+        purgedProgress += 1;
+      }
+    }
+    if (purgedQuestions > 0) safeWrite(KEYS.questions, this.questions);
+    if (purgedProgress > 0) safeWrite(KEYS.progress, this.progress);
+    return { purgedQuestions, purgedProgress };
   }
 
   analyzeImportJson(rawText, { syncSubject = false, syncScopeMode = 'exact', skipWarned = false } = {}) {
@@ -664,6 +903,17 @@ export class QuizStore {
     const hardSkipped = errors.length;
     const warnedSkipped = skipWarned ? warnings.length : 0;
 
+    let withImagesCount = 0;
+    let stemImageCount = 0;
+    let explanationImageCount = 0;
+    for (const entry of effectiveItems) {
+      const sLen = entry.norm.images?.length || 0;
+      const eLen = entry.norm.explanationImages?.length || 0;
+      if (sLen > 0 || eLen > 0) withImagesCount += 1;
+      stemImageCount += sLen;
+      explanationImageCount += eLen;
+    }
+
     return {
       ok: true,
       totalInFile: list.length,
@@ -674,6 +924,9 @@ export class QuizStore {
       hardSkipped,
       warnedSkipped,
       warnedCount: warnings.length,
+      withImagesCount,
+      stemImageCount,
+      explanationImageCount,
       skipWarned: Boolean(skipWarned),
       syncSubject: Boolean(syncSubject),
       syncScopeMode: syncScopeMode === 'prefix' ? 'prefix' : 'exact',
@@ -707,6 +960,7 @@ export class QuizStore {
     let updated = 0;
     let archived = 0;
 
+    let revivedProgress = 0;
     for (const entry of analysis.effectiveItems || []) {
       const existing = this.questions[entry.norm.id];
       if (existing && !existing.deleted && !existing.archived) {
@@ -722,6 +976,15 @@ export class QuizStore {
         archived: false,
         updatedAt: now
       };
+      // If a previously permanently-deleted ID is re-imported, clear its progress tombstone cleanly
+      if (this.progress[entry.norm.id]?.deleted) {
+        this.progress[entry.norm.id] = {
+          ...createEmptyProgress(entry.norm.id),
+          deleted: false,
+          updatedAt: now
+        };
+        revivedProgress += 1;
+      }
     }
 
     for (const oldQ of analysis.toArchive || []) {
@@ -739,6 +1002,9 @@ export class QuizStore {
     const mutated = added + updated + archived;
     if (mutated > 0) {
       safeWrite(KEYS.questions, this.questions);
+      if (revivedProgress > 0) {
+        safeWrite(KEYS.progress, this.progress);
+      }
       this._bumpPending(mutated);
     }
 
@@ -750,6 +1016,9 @@ export class QuizStore {
       skipped: analysis.skipped,
       hardSkipped: analysis.hardSkipped,
       warnedCount: analysis.warnedCount,
+      withImagesCount: analysis.withImagesCount || 0,
+      stemImageCount: analysis.stemImageCount || 0,
+      explanationImageCount: analysis.explanationImageCount || 0,
       skipWarned: analysis.skipWarned,
       errors: analysis.errors || [],
       warnings: analysis.warnings || [],
@@ -772,7 +1041,7 @@ export class QuizStore {
     let count = 0;
     for (const q of this.getActiveQuestions()) {
       const p = this.progress[q.id];
-      if (!p || p.status !== 'mastered') continue;
+      if (!p || p.deleted || p.status !== 'mastered') continue;
       if (subjectFull !== 'all' && q.subject !== subjectFull) continue;
       if (subjectGroup !== 'all') {
         const grp = getSubjectGroup(q.subject);
@@ -781,6 +1050,7 @@ export class QuizStore {
       this.progress[q.id] = {
         ...createEmptyProgress(q.id),
         ...p,
+        deleted: false,
         streak: 0,
         status: 'learning',
         nextReviewAt: '',
@@ -799,8 +1069,9 @@ export class QuizStore {
   resetAllProgress() {
     const now = Date.now();
     let count = 0;
-    for (const id of Object.keys(this.progress)) {
-      this.progress[id] = { ...createEmptyProgress(id), updatedAt: now };
+    for (const [id, p] of Object.entries(this.progress)) {
+      if (p && p.deleted) continue;
+      this.progress[id] = { ...createEmptyProgress(id), deleted: false, updatedAt: now };
       count += 1;
     }
     if (count > 0) {
@@ -828,7 +1099,15 @@ export class QuizStore {
       } else if (q.type === 'match') {
         out.pairs = q.pairs;
       }
+      if (Array.isArray(q.images) && q.images.length > 0) {
+        out.images = q.images.map((img) => (img.caption ? { url: img.url, caption: img.caption } : img.url));
+      }
       out.explanation = q.explanation || '';
+      if (Array.isArray(q.explanationImages) && q.explanationImages.length > 0) {
+        out.explanationImages = q.explanationImages.map((img) =>
+          img.caption ? { url: img.url, caption: img.caption } : img.url
+        );
+      }
       out.mnemonic = q.mnemonic || '';
       if (includeFlagMeta && q.flagged) {
         out.flagged = true;
