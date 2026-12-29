@@ -103,8 +103,20 @@ export function formatQuestionAsMarkdown(q, p, index) {
     lines.push(`- **參考答案**：${q.answer}`);
   }
 
+  if (Array.isArray(q.images) && q.images.length > 0) {
+    const imgSummary = q.images
+      .map((img) => (img.caption ? `${img.url}（${img.caption}）` : img.url))
+      .join('；');
+    lines.push(`- **題幹圖片**：${imgSummary}`);
+  }
   if (q.explanation) {
     lines.push(`- **原解析**：${q.explanation}`);
+  }
+  if (Array.isArray(q.explanationImages) && q.explanationImages.length > 0) {
+    const expImgSummary = q.explanationImages
+      .map((img) => (img.caption ? `${img.url}（${img.caption}）` : img.url))
+      .join('；');
+    lines.push(`- **解析圖片**：${expImgSummary}`);
   }
   if (q.mnemonic) {
     lines.push(`- **原口訣**：${q.mnemonic}`);
@@ -139,6 +151,9 @@ export function buildFlaggedTextList(flaggedQuestions) {
     lines.push(`### ${idx + 1}. \`${q.id}\` [${q.subject}]（${typeLabel}題）`);
     lines.push(`- **待修原因**：${q.flagReason || '（未填寫原因）'}`);
     lines.push(`- **題幹**：${q.question}`);
+    if (Array.isArray(q.images) && q.images.length > 0) {
+      lines.push(`- **題幹圖片**：${q.images.map((img) => img.url).join('；')}`);
+    }
     if (q.type === 'mcq') {
       lines.push(`- **選項**：${(q.options || []).join(' / ')}`);
       lines.push(`- **答案**：${q.answer}`);
@@ -150,6 +165,9 @@ export function buildFlaggedTextList(flaggedQuestions) {
       lines.push(`- **參考答案**：${q.answer}`);
     }
     if (q.explanation) lines.push(`- **解析**：${q.explanation}`);
+    if (Array.isArray(q.explanationImages) && q.explanationImages.length > 0) {
+      lines.push(`- **解析圖片**：${q.explanationImages.map((img) => img.url).join('；')}`);
+    }
     if (q.mnemonic) lines.push(`- **口訣**：${q.mnemonic}`);
     lines.push('');
   });

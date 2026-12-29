@@ -14,10 +14,13 @@ import {
   isMistakeQuestion,
   isMultiSelectMcq,
   parseMcqAnswerKeys,
+  parseSubject,
   previewNextSolidIntervalDays,
   splitFillStem,
   stripOptionPrefix
 } from './engine.js';
+import { resolveImageDisplayUrls } from './image.js';
+import { isQuestionStructurallyComplete } from './store.js';
 
 export function escapeHtml(str) {
   return String(str ?? '')
@@ -36,6 +39,75 @@ function renderStreakDots(streak, target) {
 function truncateText(text, maxLen = 70) {
   const str = String(text || '').trim();
   return str.length > maxLen ? `${str.slice(0, maxLen)}…` : str;
+}
+
+function countQuestionImages(q) {
+  return (q?.images?.length || 0) + (q?.explanationImages?.length || 0);
+}
+
+function renderImageGallery(
+  images,
+  { title = '題目圖片', compact = false, removable = false, questionId = '', target = 'stem' } = {}
+) {
+  if (!Array.isArray(images) || images.length === 0) return '';
+  const multiCls = images.length > 1 ? ' is-multi' : '';
+  const compactCls = compact ? ' is-compact' : '';
+
+  const figuresHtml = images
+    .map((entry, idx) => {
+      const rawUrl = typeof entry === 'string' ? entry : entry?.url || '';
+      const caption = typeof entry === 'object' && entry?.caption ? entry.caption : '';
+      const { primaryUrl, fallbackUrl, isDrive } = resolveImageDisplayUrls(rawUrl);
+      if (!primaryUrl) return '';
+      const altText = caption || `${title} ${idx + 1}`;
+      const removeBtn = removable
+        ? `<button class="q-image-remove-btn" data-action="remove-question-image" data-id="${escapeHtml(questionId)}" data-target="${escapeHtml(target)}" data-index="${idx}" type="button" title="移除此圖片" aria-label="移除此圖片">✕</button>`
+        : '';
+
+      return `
+        <figure class="q-image-figure">
+          ${removeBtn}
+          <button
+            type="button"
+            class="q-image-trigger"
+            data-action="open-lightbox"
+            data-src="${escapeHtml(primaryUrl)}"
+            data-fallback="${escapeHtml(fallbackUrl)}"
+            data-caption="${escapeHtml(caption)}"
+            data-title="${escapeHtml(title)}"
+            aria-label="點擊放大檢視${escapeHtml(altText)}"
+          >
+            <img
+              class="q-image-el"
+              src="${escapeHtml(primaryUrl)}"
+              data-primary-src="${escapeHtml(primaryUrl)}"
+              data-fallback-src="${escapeHtml(fallbackUrl)}"
+              data-is-drive="${isDrive ? '1' : '0'}"
+              alt="${escapeHtml(altText)}"
+              loading="lazy"
+              decoding="async"
+              referrerpolicy="no-referrer"
+            />
+            <span class="q-image-zoom-hint" aria-hidden="true">🔍 放大</span>
+          </button>
+          <div class="q-image-error hidden">
+            <div class="q-image-error-title">⚠ 圖片載入失敗</div>
+            <div class="q-image-error-desc">${
+              isDrive
+                ? '請確認網路已連線，且該 Google Drive 檔案已設為「知道連結的任何人可檢視」。'
+                : '請確認圖片網址有效或網路連線正常。'
+            }</div>
+            <button class="btn btn-secondary btn-sm" data-action="retry-image" type="button">↻ 重試載入</button>
+          </div>
+          ${caption ? `<figcaption class="q-image-caption">${escapeHtml(caption)}</figcaption>` : ''}
+        </figure>
+      `;
+    })
+    .filter(Boolean)
+    .join('');
+
+  if (!figuresHtml) return '';
+  return `<div class="q-image-gallery${multiCls}${compactCls}">${figuresHtml}</div>`;
 }
 
 function renderAnswerDetailBlock(q) {
@@ -131,20 +203,27 @@ export function renderHomeView(store, homeFilters) {
     : '';
 
   const groupsWithUnits = hierarchy.filter((g) => g.units.length > 0);
-  const visibleUnitGroups = homeFilters.showAllUnits
-    ? groupsWithUnits
-    : groupsWithUnits.filter((g) => g.allSubjects.some((s) => selectedSubjectSet.has(s)));
+  const manageMode = Boolean(homeFilters.manageMode);
+  const archivedCountTotal = store.getArchivedQuestions().length;
+  const visibleUnitGroups =
+    manageMode || homeFilters.showAllUnits
+      ? groupsWithUnits
+      : groupsWithUnits.filter((g) => g.allSubjects.some((s) => selectedSubjectSet.has(s)));
 
   const unitRowHtml =
     visibleUnitGroups.length > 0
       ? `
         <div class="filter-group">
           <div class="filter-label-row">
-            <span class="filter-label">單元／範圍（可複選，點一下可取消或加選）</span>
+            <span class="filter-label">${
+              manageMode
+                ? '單元整理（點擊各單元右側「封存」即可移出刷題池）'
+                : '單元／範圍（可複選，點一下可取消或加選）'
+            }</span>
             ${
-              groupsWithUnits.length > visibleUnitGroups.length
+              !manageMode && groupsWithUnits.length > visibleUnitGroups.length
                 ? `<button class="filter-inline-action" data-action="toggle-show-all-units" type="button">展開全部單元</button>`
-                : homeFilters.showAllUnits
+                : !manageMode && homeFilters.showAllUnits
                   ? `<button class="filter-inline-action" data-action="toggle-show-all-units" type="button">只顯示已選科目單元</button>`
                   : ''
             }
@@ -159,6 +238,15 @@ export function renderHomeView(store, homeFilters) {
                       ${g.units
                         .map((u) => {
                           const isSelected = selectedSubjectSet.has(u.full);
+                          if (manageMode) {
+                            return `
+                              <div class="manage-unit-chip">
+                                <span class="manage-unit-name">${escapeHtml(u.unit)}</span>
+                                <span class="pill-count">${u.count} 題</span>
+                                <button class="manage-chip-btn" data-action="home-archive-unit" data-subject="${escapeHtml(u.full)}" type="button" title="封存「${escapeHtml(u.full)}」全部 ${u.count} 題">封存</button>
+                              </div>
+                            `;
+                          }
                           return `
                             <button class="pill ${isSelected ? 'active' : ''}" data-action="toggle-subject-unit" data-val="${escapeHtml(u.full)}" type="button" aria-pressed="${isSelected}">
                               ${isSelected ? '✓ ' : ''}${escapeHtml(u.unit)} <span class="pill-count">到期${u.dueReview}/新${u.newCount}/掌${u.mastered}</span>
@@ -255,17 +343,33 @@ export function renderHomeView(store, homeFilters) {
         <div class="filter-group">
           <div class="filter-label-row">
             <span class="filter-label">科目（可複選${selectedSubjectSet.size > 0 ? `・已選 ${selectedSubjectSet.size} 個範圍` : ''}）</span>
-            ${
-              selectedSubjectSet.size > 0
-                ? `<button class="filter-inline-action" data-action="clear-subject-filter" type="button">重設為全部</button>`
-                : ''
-            }
+            <div class="filter-inline-group">
+              ${
+                selectedSubjectSet.size > 0 && !manageMode
+                  ? `<button class="filter-inline-action" data-action="clear-subject-filter" type="button">重設為全部</button>`
+                  : ''
+              }
+              <button class="btn-manage-toggle ${manageMode ? 'is-active' : ''}" data-action="toggle-home-manage" type="button" aria-pressed="${manageMode}">
+                ${manageMode ? '✓ 完成整理' : '⚙ 整理科目'}
+              </button>
+            </div>
           </div>
-          <div class="pill-list" style="margin-bottom:4px;">
-            <button class="pill ${selectedSubjectSet.size === 0 ? 'active' : ''}" data-action="clear-subject-filter" type="button" aria-pressed="${selectedSubjectSet.size === 0}">
-              全部科目 <span class="pill-count">${stats.total}</span>
-            </button>
-          </div>
+          ${
+            manageMode
+              ? `
+                <div class="home-manage-banner">
+                  <span>整理模式：可一鍵<strong>封存整科</strong>或<strong>封存單元</strong>（保留作答進度、隨時可復原）。如需永久刪除請前往已封存分頁。</span>
+                  <button class="btn btn-secondary btn-sm" data-action="go-bank-archived" type="button">前往已封存（${archivedCountTotal}）→</button>
+                </div>
+              `
+              : `
+                <div class="pill-list" style="margin-bottom:4px;">
+                  <button class="pill ${selectedSubjectSet.size === 0 ? 'active' : ''}" data-action="clear-subject-filter" type="button" aria-pressed="${selectedSubjectSet.size === 0}">
+                    全部科目 <span class="pill-count">${stats.total}</span>
+                  </button>
+                </div>
+              `
+          }
           <div class="subject-card-grid">
             ${hierarchy
               .map((g) => {
@@ -274,6 +378,23 @@ export function renderHomeView(store, homeFilters) {
                 const isPartial = pickedCount > 0 && pickedCount < g.allSubjects.length;
                 const cls = isFull ? 'active' : isPartial ? 'is-partial' : '';
                 const unitTag = isPartial ? `（已選 ${pickedCount}/${g.allSubjects.length} 單元）` : '';
+                if (manageMode) {
+                  return `
+                    <div class="subject-card is-manage-card">
+                      <div class="subject-card-top">
+                        <span class="subject-card-name">${escapeHtml(g.group)}</span>
+                        <button class="btn-archive-inline" data-action="home-archive-group" data-group="${escapeHtml(g.group)}" type="button">
+                          封存整科（${g.count} 題）
+                        </button>
+                      </div>
+                      <div class="subject-card-srs">
+                        <span>共 ${g.allSubjects.length} 個範圍</span>
+                        <span aria-hidden="true">·</span>
+                        <span>到期 <strong>${g.dueReview}</strong> / 新 <strong>${g.newCount}</strong> / 掌 <strong>${g.mastered}</strong></span>
+                      </div>
+                    </div>
+                  `;
+                }
                 return `
                   <button class="subject-card ${cls}" data-action="toggle-subject-group" data-val="${escapeHtml(g.group)}" type="button" aria-pressed="${isFull || isPartial}">
                     <div class="subject-card-top">
@@ -376,17 +497,72 @@ function renderThreeFeedbackButtons(isRetry, store, prevProgress, suggestedOutco
 }
 
 function renderExplanationAndMnemonic(q) {
-  const expHtml = q.explanation
-    ? `<div><div class="answer-box-label">解析</div><p class="explanation-text">${escapeHtml(q.explanation)}</p></div>`
+  const expTextHtml = q.explanation
+    ? `<p class="explanation-text">${escapeHtml(q.explanation)}</p>`
     : '';
+  const expImgsHtml = renderImageGallery(q.explanationImages, { title: '解析圖片' });
+  const expBlock =
+    expTextHtml || expImgsHtml
+      ? `<div class="stack-xs"><div class="answer-box-label">解析${expImgsHtml ? '與標註圖' : ''}</div>${expTextHtml}${expImgsHtml}</div>`
+      : '';
   const mnHtml = q.mnemonic
     ? `<div class="mnemonic-box"><strong>記憶口訣：</strong>${escapeHtml(q.mnemonic)}</div>`
     : '';
-  return `${expHtml}${mnHtml}`;
+  return `${expBlock}${mnHtml}`;
+}
+
+function renderMalformedQuestionBody(q, cardState, { missingLabel, missingField, flagReason }) {
+  const stemImgsHtml = renderImageGallery(q.images, { title: '題幹圖片' });
+  const revealed = Boolean(cardState?.revealed);
+  const answerSummary = q.answer
+    ? `<div class="answer-box"><div class="answer-box-label">記錄中的答案</div>${escapeHtml(q.answer)}</div>`
+    : '';
+  return `
+    <p class="quiz-question">${escapeHtml(q.question)}</p>
+    ${stemImgsHtml}
+    <div class="malformed-card stack-sm" role="alert">
+      <div class="malformed-title">⚠️ 題目資料異常：缺少${escapeHtml(missingLabel)}</div>
+      <p class="malformed-desc">
+        此題（<code>${escapeHtml(q.id)}</code>）的 <code>${escapeHtml(missingField)}</code> 欄位目前為空，無法正常作答。請從「題庫管理」重新匯入完整 JSON 題庫，或於新版同步後由完整裝置自動修復（同 ID 匯入會保留原本作答進度）。
+      </p>
+      <div class="btn-row">
+        ${
+          !revealed
+            ? `<button class="btn btn-secondary btn-sm" data-action="malformed-reveal" type="button">查看答案與解析</button>`
+            : ''
+        }
+        <button class="btn btn-primary btn-sm" data-action="malformed-flag-skip" data-id="${escapeHtml(q.id)}" data-reason="${escapeHtml(flagReason)}" type="button">
+          ⚑ 標記待修並跳下一題
+        </button>
+        <button class="btn btn-ghost btn-sm" data-action="malformed-skip" type="button">略過此題</button>
+      </div>
+    </div>
+    ${
+      revealed
+        ? `
+          <div class="reveal-panel">
+            ${answerSummary}
+            ${renderExplanationAndMnemonic(q)}
+            <div style="margin-top:8px;">
+              <button class="btn btn-primary btn-block" data-action="malformed-skip" type="button">下一題 →</button>
+            </div>
+          </div>
+        `
+        : ''
+    }
+  `;
 }
 
 function renderMcqBody(q, cardState, isRetry, store) {
+  if (!Array.isArray(q.options) || q.options.length < 2) {
+    return renderMalformedQuestionBody(q, cardState, {
+      missingLabel: '選項列表（options）',
+      missingField: 'options',
+      flagReason: '缺選項（options 為空）'
+    });
+  }
   const isMulti = isMultiSelectMcq(q);
+  const stemImgsHtml = renderImageGallery(q.images, { title: '題幹圖片' });
 
   if (isMulti) {
     const { revealed, selectedIndices = [], mcqMultiResult, preProgress } = cardState;
@@ -511,6 +687,7 @@ function renderMcqBody(q, cardState, isRetry, store) {
 
     return `
       <p class="quiz-question">${escapeHtml(q.question)}</p>
+      ${stemImgsHtml}
       ${toolbarHtml}
       <div class="mcq-options">${optsHtml}</div>
       ${footerHtml}
@@ -580,6 +757,7 @@ function renderMcqBody(q, cardState, isRetry, store) {
 
   return `
     <p class="quiz-question">${escapeHtml(q.question)}</p>
+    ${stemImgsHtml}
     <div class="mcq-options">${optsHtml}</div>
     ${revealHtml}
     ${!revealed ? '<div class="kbd-hint">鍵盤捷徑：按 A–D 或 1–4 直接作答</div>' : ''}
@@ -588,15 +766,18 @@ function renderMcqBody(q, cardState, isRetry, store) {
 
 function renderQaBody(q, cardState, isRetry, store) {
   const { revealed, preProgress } = cardState;
+  const stemImgsHtml = renderImageGallery(q.images, { title: '題幹圖片' });
   if (!revealed) {
     return `
       <p class="quiz-question">${escapeHtml(q.question)}</p>
+      ${stemImgsHtml}
       <button class="btn btn-primary btn-block" data-action="qa-reveal" type="button">顯示答案</button>
       <div class="kbd-hint">鍵盤捷徑：按空白鍵顯示答案</div>
     `;
   }
   return `
     <p class="quiz-question">${escapeHtml(q.question)}</p>
+    ${stemImgsHtml}
     <div class="reveal-panel" style="margin-top:0;padding-top:0;border-top:none;">
       <div class="answer-box">
         <div class="answer-box-label">參考答案</div>
@@ -610,9 +791,17 @@ function renderQaBody(q, cardState, isRetry, store) {
 
 function renderFillBody(q, cardState, isRetry, store) {
   const blanks = q.blanks || [];
+  if (blanks.length < 1) {
+    return renderMalformedQuestionBody(q, cardState, {
+      missingLabel: '填空標準答案（blanks）',
+      missingField: 'blanks',
+      flagReason: '缺填空答案（blanks 為空）'
+    });
+  }
   const values = cardState.fillValues || blanks.map(() => '');
   const revealed = cardState.revealed;
   const parts = splitFillStem(q.question);
+  const stemImgsHtml = renderImageGallery(q.images, { title: '題幹圖片' });
 
   let stemHtml = '';
   parts.forEach((part, idx) => {
@@ -670,6 +859,7 @@ function renderFillBody(q, cardState, isRetry, store) {
   if (!revealed) {
     return `
       <div class="quiz-question">${stemHtml}</div>
+      ${stemImgsHtml}
       <div class="fill-inputs">${inputsHtml}</div>
       <div class="btn-row">
         <button class="btn btn-primary" data-action="fill-check" type="button">檢查答案</button>
@@ -691,6 +881,7 @@ function renderFillBody(q, cardState, isRetry, store) {
 
   return `
     <div class="quiz-question">${stemHtml}</div>
+    ${stemImgsHtml}
     <div class="fill-inputs">${inputsHtml}</div>
     <div class="reveal-panel">
       <div class="result-banner ${bannerClass}">
@@ -708,11 +899,19 @@ function renderFillBody(q, cardState, isRetry, store) {
 
 function renderMatchBody(q, cardState, isRetry, store) {
   const pairs = q.pairs || [];
+  if (pairs.length < 2) {
+    return renderMalformedQuestionBody(q, cardState, {
+      missingLabel: '配對項目（pairs）',
+      missingField: 'pairs',
+      flagReason: '缺配對項目（pairs 為空）'
+    });
+  }
   const rightOrder = cardState.matchRightOrder || pairs.map((_, i) => i);
   const userMatches = cardState.matchPairs || {}; // leftIdx -> rightIdx
   const selected = cardState.matchSelected; // { side: 'L'|'R', idx: number } | null
   const revealed = cardState.revealed;
   const skippedReveal = cardState.matchSkipped;
+  const stemImgsHtml = renderImageGallery(q.images, { title: '題幹圖片' });
 
   const matchedLeftKeys = Object.keys(userMatches).map(Number).sort((a, b) => a - b);
   const getSlot = (leftIdx) => matchedLeftKeys.indexOf(leftIdx);
@@ -798,6 +997,7 @@ function renderMatchBody(q, cardState, isRetry, store) {
   if (!revealed) {
     return `
       <p class="quiz-question">${escapeHtml(q.question)}</p>
+      ${stemImgsHtml}
       ${toolbarHtml}
       <div class="match-grid">
         <div class="match-col">${leftColHtml}</div>
@@ -827,6 +1027,7 @@ function renderMatchBody(q, cardState, isRetry, store) {
 
   return `
     <p class="quiz-question">${escapeHtml(q.question)}</p>
+    ${stemImgsHtml}
     <div class="match-grid">
       <div class="match-col">${leftColHtml}</div>
       <div class="match-col">${rightColHtml}</div>
@@ -1032,6 +1233,7 @@ export function renderMistakesView(store, mistakeState) {
       const statusTag = p.isWrong && p.streak === 0
         ? '<span class="tag tag-err">答錯歸零</span>'
         : '<span class="tag tag-warn">答對但不熟</span>';
+      const imgCount = countQuestionImages(q);
       return `
         <div class="item-card">
           <button class="item-card-summary" data-action="toggle-mistake-item" data-id="${escapeHtml(q.id)}" type="button" aria-expanded="${expanded}">
@@ -1040,6 +1242,7 @@ export function renderMistakesView(store, mistakeState) {
                 <span class="tag">${escapeHtml(q.subject)}</span>
                 <span class="tag ${isMultiSelectMcq(q) ? 'tag-multi' : ''}">${escapeHtml(getQuestionTypeLabel(q))}</span>
                 ${statusTag}
+                ${imgCount > 0 ? `<span class="tag tag-img">🖼 ${imgCount} 圖</span>` : ''}
                 ${q.flagged ? '<span class="tag tag-warn">⚑ 待修</span>' : ''}
               </div>
               <span style="font-size:12px;color:var(--muted);">${expanded ? '收合 ▲' : '展開 ▼'}</span>
@@ -1050,8 +1253,10 @@ export function renderMistakesView(store, mistakeState) {
             expanded
               ? `
                 <div class="item-card-detail">
+                  ${q.images?.length ? `<div class="stack-xs"><div class="detail-sublabel">題幹圖片</div>${renderImageGallery(q.images, { title: '題幹圖片', compact: true })}</div>` : ''}
                   ${renderAnswerDetailBlock(q)}
                   ${q.explanation ? `<div><strong>解析：</strong>${escapeHtml(q.explanation)}</div>` : ''}
+                  ${q.explanationImages?.length ? `<div class="stack-xs"><div class="detail-sublabel">解析圖片</div>${renderImageGallery(q.explanationImages, { title: '解析圖片', compact: true })}</div>` : ''}
                   ${q.mnemonic ? `<div class="mnemonic-box"><strong>口訣：</strong>${escapeHtml(q.mnemonic)}</div>` : ''}
                 </div>
               `
@@ -1252,6 +1457,10 @@ function renderImportPreviewCard(preview, bankState) {
       : '';
 
   const totalActionCount = preview.added + preview.updated + preview.archived;
+  const imgStatsBadge =
+    preview.withImagesCount > 0
+      ? `<div class="import-img-stat">🖼 本次含圖 <strong>${preview.withImagesCount}</strong> 題（題幹圖 ${preview.stemImageCount} 張・解析圖 ${preview.explanationImageCount} 張，Drive 連結將自動轉為直連）</div>`
+      : '';
 
   return `
     <div class="card-soft import-preview-card stack-sm" aria-label="匯入前差異預覽">
@@ -1261,6 +1470,7 @@ function renderImportPreviewCard(preview, bankState) {
       </div>
 
       ${renderImportSummaryMetrics(preview)}
+      ${imgStatsBadge}
       ${archivePreviewHtml}
       ${renderImportSkippedDetails(preview, true)}
 
@@ -1271,6 +1481,78 @@ function renderImportPreviewCard(preview, bankState) {
         <button class="btn btn-ghost" data-action="cancel-import-preview" type="button">取消預覽</button>
       </div>
     </div>
+  `;
+}
+
+function renderDriveUploadPanel(store, bankState) {
+  const hasGas = Boolean(store.settings.gasUrl && store.settings.gasUrl.trim());
+  const uploaded = bankState.uploadedImages || [];
+  const uploading = Boolean(bankState.uploadingImages);
+  const uploadMsg = bankState.uploadStatusText || '';
+
+  const uploadedListHtml =
+    uploaded.length > 0
+      ? `
+        <div class="stack-xs" style="margin-top:8px;">
+          ${uploaded
+            .map(
+              (item, idx) => `
+                <div class="uploaded-img-row">
+                  <button
+                    type="button"
+                    class="uploaded-img-thumb-btn"
+                    data-action="open-lightbox"
+                    data-src="${escapeHtml(item.url)}"
+                    data-fallback="${escapeHtml(item.fallbackUrl || '')}"
+                    data-title="${escapeHtml(item.name || '已上傳圖片')}"
+                  >
+                    <img src="${escapeHtml(item.url)}" data-fallback-src="${escapeHtml(item.fallbackUrl || '')}" alt="${escapeHtml(item.name || '已上傳圖片')}" loading="lazy" referrerpolicy="no-referrer" />
+                  </button>
+                  <div class="uploaded-img-info">
+                    <div class="uploaded-img-name">${escapeHtml(item.name || `圖片 ${idx + 1}`)}${item.sizeKB ? `（${item.sizeKB} KB）` : ''}</div>
+                    <div class="uploaded-img-url">${escapeHtml(item.url)}</div>
+                  </div>
+                  <div class="uploaded-img-actions">
+                    <button class="btn btn-secondary btn-sm" data-action="copy-uploaded-url" data-index="${idx}" type="button">複製網址</button>
+                    <button class="btn btn-ghost btn-sm" data-action="copy-uploaded-json" data-index="${idx}" type="button">複製 JSON</button>
+                  </div>
+                </div>
+              `
+            )
+            .join('')}
+        </div>
+      `
+      : '';
+
+  return `
+    <details class="card-soft drive-upload-panel" ${bankState.driveUploadOpen || uploaded.length > 0 || uploading ? 'open' : ''}>
+      <summary class="drive-upload-summary">
+        <span>📤 上傳圖片至個人 Google Drive 取得網址（免放 GitHub）</span>
+        <span class="helper-text" style="font-size:12px;">支援平板相簿／筆電截圖</span>
+      </summary>
+      <div class="stack-sm" style="margin-top:10px;">
+        <p class="helper-text" style="font-size:12.5px;">
+          選擇圖片後會自動壓縮為高畫質 WebP/JPG，透過你的 <code>Code.gs (v5)</code> 存進個人 Google Drive「墨韻刷題圖片庫」資料夾並回傳直連網址。
+        </p>
+        ${
+          !hasGas
+            ? `
+              <div class="result-banner warn">
+                <span>尚未設定 Google Apps Script 同步網址，請先到設定頁填入網址並部署新版 Code.gs。</span>
+                <button class="btn btn-secondary btn-sm" data-action="go-tab" data-tab="settings" type="button">前往設定</button>
+              </div>
+            `
+            : `
+              <label class="dropzone drive-dropzone ${uploading ? 'is-uploading' : ''}" id="drive-image-dropzone">
+                <input type="file" id="drive-image-upload-input" accept="image/*" multiple class="hidden" ${uploading ? 'disabled' : ''} />
+                <div style="font-weight:600;margin-bottom:4px;">${uploading ? escapeHtml(uploadMsg || '圖片壓縮上傳中…') : '點擊選擇圖片（可一次選多張）或拖曳至此'}</div>
+                <div class="helper-text">自動縮放至 ≤1600px，不進 GitHub、不佔試算表儲存格空間</div>
+              </label>
+            `
+        }
+        ${uploadedListHtml}
+      </div>
+    </details>
   `;
 }
 
@@ -1297,6 +1579,11 @@ export function renderBankView(store, bankState) {
                   <span>匯入完成！同 ID 題目已保留原有進度與排程${r.archived > 0 ? '，封存狀態已排入雲端同步' : ''}。</span>
                 </div>
                 ${renderImportSummaryMetrics(r)}
+                ${
+                  r.withImagesCount > 0
+                    ? `<div class="import-img-stat">🖼 本次已寫入含圖題目 <strong>${r.withImagesCount}</strong> 題（題幹圖 ${r.stemImageCount}・解析圖 ${r.explanationImageCount}）</div>`
+                    : ''
+                }
                 ${renderImportSkippedDetails(r, false)}
               </div>
             `;
@@ -1307,18 +1594,20 @@ export function renderBankView(store, bankState) {
       <section class="card stack-md">
         <div>
           <h2 class="section-title">批次匯入題庫（JSON）</h2>
-          <p class="helper-text">支援 <code>mcq</code>（選擇）、<code>qa</code>（問答）、<code>fill</code>（填充）、<code>match</code>（配對）四種題型。匯入前會自動進行品質防呆檢查並顯示差異預覽。</p>
+          <p class="helper-text">支援 <code>mcq</code>（單／複選）、<code>qa</code>（問答）、<code>fill</code>（填充）、<code>match</code>（配對），以及選填題幹圖（<code>image</code> / <code>images</code> / <code>imageCaption</code>）與解析圖（<code>explanation_image</code> / <code>explanationImages</code>）。</p>
         </div>
+
+        ${renderDriveUploadPanel(store, bankState)}
 
         <label class="dropzone" id="json-dropzone">
           <input type="file" id="json-file-input" accept=".json,application/json" class="hidden" />
           <div style="font-weight:600;margin-bottom:4px;">點擊選擇或拖曳 .json 題庫檔案</div>
-          <div class="helper-text">上傳後會先進入差異預覽，確認無誤再寫入</div>
+          <div class="helper-text">上傳後會先進入差異預覽與圖片格式防呆檢查，確認無誤再寫入</div>
         </label>
 
         <div class="field">
           <label for="json-paste-area">或直接貼上 JSON 文字</label>
-          <textarea id="json-paste-area" class="textarea" placeholder='[{"id": "tcm_001", "subject": "方劑學-解表劑", "type": "mcq", ...}]'>${escapeHtml(bankState.pasteText)}</textarea>
+          <textarea id="json-paste-area" class="textarea" placeholder='[{"id": "tcm_001", "subject": "方劑學-解表劑", "type": "mcq", "image": "https://...", ...}]'>${escapeHtml(bankState.pasteText)}</textarea>
         </div>
 
         <div class="card-soft stack-xs">
@@ -1359,28 +1648,42 @@ export function renderBankView(store, bankState) {
       </section>
     `;
   } else {
-    const statusFilter = bankState.statusFilter || 'active'; // 'active' | 'flagged' | 'archived'
-    const basePool =
-      statusFilter === 'flagged' ? flaggedAll : statusFilter === 'archived' ? archivedAll : active;
-
-    const query = (bankState.search || '').trim().toLowerCase();
-    const subjects = Array.from(new Set(basePool.map((q) => q.subject))).sort((a, b) =>
-      a.localeCompare(b, 'zh-Hant')
-    );
-    const activeSubject = subjects.includes(bankState.subject) ? bankState.subject : 'all';
-
-    const filtered = basePool.filter((q) => {
-      if (activeSubject !== 'all' && q.subject !== activeSubject) return false;
-      if (bankState.type !== 'all' && q.type !== bankState.type) return false;
-      if (query) {
-        const hay = `${q.id} ${q.subject} ${q.question} ${q.answer} ${q.flagReason || ''} ${(q.blanks || []).join(' ')} ${(q.pairs || []).map((p) => p.left + p.right).join(' ')}`.toLowerCase();
-        if (!hay.includes(query)) return false;
-      }
-      return true;
-    });
+    const {
+      statusFilter,
+      basePool,
+      groups,
+      subjects,
+      activeSubject,
+      activeScopeLabel,
+      filtered,
+      malformedAll
+    } = getBankFilteredQuestions(store, bankState);
 
     const masteredInFilter = filtered.filter((q) => store.getProgress(q.id).status === 'mastered').length;
     const nowMs = Date.now();
+    const hasGas = Boolean(store.settings.gasUrl && store.settings.gasUrl.trim());
+    const attachingId = bankState.attachingQuestionId || '';
+    const selectMode = Boolean(bankState.selectMode);
+    const selectedIds = bankState.selectedIds instanceof Set ? bankState.selectedIds : new Set();
+    const validSelectedIds = Array.from(selectedIds).filter((id) => basePool.some((q) => q.id === id));
+    const selectedCount = validSelectedIds.length;
+    const filteredIdsAllSelected =
+      filtered.length > 0 && filtered.every((q) => selectedIds.has(q.id));
+
+    const malformedBannerHtml =
+      statusFilter === 'active' && malformedAll.length > 0
+        ? `
+          <div class="malformed-bank-banner">
+            <div class="malformed-bank-copy">
+              <strong>⚠️ 偵測到 ${malformedAll.length} 題資料異常（缺少選項／空格／配對）</strong>
+              <span>請重新匯入完整 JSON 題庫（同 ID 匯入會保留原本作答紀錄與進度），或由正常裝置同步自動修復。</span>
+            </div>
+            <button class="btn btn-secondary btn-sm" data-action="toggle-bank-malformed" type="button">
+              ${bankState.malformedOnly ? '顯示全部題目' : `只看異常題（${malformedAll.length}）`}
+            </button>
+          </div>
+        `
+        : '';
 
     const flaggedActionsHtml =
       statusFilter === 'flagged'
@@ -1401,6 +1704,55 @@ export function renderBankView(store, bankState) {
         `
         : '';
 
+    const archivedGuideHtml =
+      statusFilter === 'archived'
+        ? `
+          <div class="archived-guide-banner">
+            <span><strong>兩階段垃圾桶：</strong>已封存題目皆保留作答紀錄與遺忘曲線排程，可隨時一鍵恢復；確認不再需要時，可透過「批次選取」或下方範圍按鈕永久刪除（絕不刪除 Google Drive 原圖）。</span>
+          </div>
+        `
+        : '';
+
+    const scopeActionButtonsHtml = (() => {
+      if (filtered.length === 0) return '';
+      if (statusFilter === 'archived') {
+        return `
+          <button class="btn btn-secondary btn-sm" data-action="bank-restore-scope" type="button">
+            恢復${activeSubject === 'all' ? '目前篩選' : `「${escapeHtml(truncateText(activeScopeLabel, 14))}」`}（${filtered.length} 題）
+          </button>
+          <button class="btn btn-danger-outline btn-sm" data-action="bank-delete-scope" type="button">
+            永久刪除${activeSubject === 'all' ? '目前篩選' : `「${escapeHtml(truncateText(activeScopeLabel, 14))}」`}（${filtered.length} 題）
+          </button>
+        `;
+      }
+      if (activeSubject !== 'all') {
+        return `
+          <button class="btn btn-secondary btn-sm btn-archive-scope" data-action="bank-archive-scope" type="button">
+            封存「${escapeHtml(truncateText(activeScopeLabel, 14))}」（${filtered.length} 題）
+          </button>
+        `;
+      }
+      return '';
+    })();
+
+    const selectModeBarHtml = selectMode
+      ? `
+        <div class="bank-select-bar">
+          <div class="bank-select-bar-info">
+            已選 <strong>${selectedCount}</strong> 題（目前篩選共 ${filtered.length} 題）
+          </div>
+          <div class="bank-select-bar-actions">
+            <button class="btn btn-secondary btn-sm" data-action="bank-select-all-filtered" type="button" ${filtered.length === 0 || filteredIdsAllSelected ? 'disabled' : ''}>
+              全選目前篩選（${filtered.length} 題）
+            </button>
+            <button class="btn btn-ghost btn-sm" data-action="bank-clear-selection" type="button" ${selectedCount === 0 ? 'disabled' : ''}>
+              清除選取
+            </button>
+          </div>
+        </div>
+      `
+      : '';
+
     const listHtml =
       filtered.length === 0
         ? `<div class="card"><p class="helper-text" style="text-align:center;">${
@@ -1414,7 +1766,10 @@ export function renderBankView(store, bankState) {
             .slice(0, 120)
             .map((q) => {
               const p = store.getProgress(q.id);
-              const expanded = bankState.expandedIds.has(q.id);
+              const expanded = !selectMode && bankState.expandedIds.has(q.id);
+              const isSelected = selectMode && selectedIds.has(q.id);
+              const imgCount = countQuestionImages(q);
+              const isMalformed = !isQuestionStructurallyComplete(q);
               const statusBadge = q.archived
                 ? '<span class="tag tag-err">已封存</span>'
                 : p.status === 'mastered'
@@ -1431,6 +1786,36 @@ export function renderBankView(store, bankState) {
                 ? `<span class="tag tag-warn">⚑ 待修${q.flagReason ? `：${escapeHtml(truncateText(q.flagReason, 18))}` : ''}</span>`
                 : '';
 
+              const malformedBadge = isMalformed
+                ? '<span class="tag tag-err">⚠️ 缺選項/配對</span>'
+                : '';
+
+              const isAttachingThis = attachingId === q.id;
+
+              if (selectMode) {
+                return `
+                  <div class="item-card is-selectable ${isSelected ? 'is-selected' : ''}">
+                    <button class="item-card-summary item-card-select-row" data-action="toggle-bank-select-item" data-id="${escapeHtml(q.id)}" type="button" aria-pressed="${isSelected}">
+                      <span class="bank-check-box ${isSelected ? 'is-checked' : ''}" aria-hidden="true">${isSelected ? '✓' : ''}</span>
+                      <div class="item-card-select-body">
+                        <div class="item-card-meta">
+                          <div class="item-card-tags">
+                            <span class="tag">${escapeHtml(q.subject)}</span>
+                            <span class="tag ${isMultiSelectMcq(q) ? 'tag-multi' : ''}">${escapeHtml(getQuestionTypeLabel(q))}</span>
+                            ${statusBadge}
+                            ${malformedBadge}
+                            ${imgCount > 0 ? `<span class="tag tag-img">🖼 ${imgCount} 圖</span>` : ''}
+                            ${flagBadge}
+                          </div>
+                          <span style="font-size:12px;color:var(--muted);font-family:var(--font-mono);">${escapeHtml(q.id)}</span>
+                        </div>
+                        <div class="item-card-q">${escapeHtml(q.question)}</div>
+                      </div>
+                    </button>
+                  </div>
+                `;
+              }
+
               return `
                 <div class="item-card">
                   <button class="item-card-summary" data-action="toggle-bank-item" data-id="${escapeHtml(q.id)}" type="button" aria-expanded="${expanded}">
@@ -1439,6 +1824,8 @@ export function renderBankView(store, bankState) {
                         <span class="tag">${escapeHtml(q.subject)}</span>
                         <span class="tag ${isMultiSelectMcq(q) ? 'tag-multi' : ''}">${escapeHtml(getQuestionTypeLabel(q))}</span>
                         ${statusBadge}
+                        ${malformedBadge}
+                        ${imgCount > 0 ? `<span class="tag tag-img">🖼 ${imgCount} 圖</span>` : ''}
                         ${flagBadge}
                       </div>
                       <span style="font-size:12px;color:var(--muted);font-family:var(--font-mono);">${escapeHtml(q.id)}</span>
@@ -1450,18 +1837,46 @@ export function renderBankView(store, bankState) {
                       ? `
                         <div class="item-card-detail">
                           ${q.flagged ? `<div class="flag-reason-banner"><strong>⚑ 待修原因：</strong>${escapeHtml(q.flagReason || '（未填寫）')}</div>` : ''}
+                          ${
+                            q.images?.length
+                              ? `<div class="stack-xs"><div class="detail-sublabel">題幹圖片（點縮圖放大，右上 ✕ 可移除）</div>${renderImageGallery(q.images, { title: '題幹圖片', compact: true, removable: !q.archived, questionId: q.id, target: 'stem' })}</div>`
+                              : ''
+                          }
                           ${renderAnswerDetailBlock(q)}
                           ${q.explanation ? `<div><strong>解析：</strong>${escapeHtml(q.explanation)}</div>` : ''}
+                          ${
+                            q.explanationImages?.length
+                              ? `<div class="stack-xs"><div class="detail-sublabel">解析圖片（點縮圖放大，右上 ✕ 可移除）</div>${renderImageGallery(q.explanationImages, { title: '解析圖片', compact: true, removable: !q.archived, questionId: q.id, target: 'explanation' })}</div>`
+                              : ''
+                          }
                           ${q.mnemonic ? `<div class="mnemonic-box"><strong>口訣：</strong>${escapeHtml(q.mnemonic)}</div>` : ''}
                           ${
                             p.nextReviewAt
                               ? `<div class="helper-text" style="font-size:12px;">下次複習排程：${escapeHtml(new Date(p.nextReviewAt).toLocaleString('zh-TW', { hour12: false }))}（間隔 ${p.intervalDays || 0} 天）</div>`
                               : ''
                           }
+                          ${
+                            !q.archived
+                              ? `
+                                <div class="bank-attach-row">
+                                  <button class="btn btn-secondary btn-sm" data-action="trigger-attach-image" data-id="${escapeHtml(q.id)}" data-target="stem" type="button" ${isAttachingThis ? 'disabled' : ''}>
+                                    ${isAttachingThis ? '上傳中…' : '＋ 補傳題幹圖'}
+                                  </button>
+                                  <button class="btn btn-secondary btn-sm" data-action="trigger-attach-image" data-id="${escapeHtml(q.id)}" data-target="explanation" type="button" ${isAttachingThis ? 'disabled' : ''}>
+                                    ${isAttachingThis ? '上傳中…' : '＋ 補傳解析圖'}
+                                  </button>
+                                  ${!hasGas ? '<span class="helper-text" style="font-size:12px;">（或貼上網址綁定；設定 GAS 後可直接上傳 Drive）</span>' : ''}
+                                </div>
+                              `
+                              : ''
+                          }
                           <div style="display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding-top:4px;">
                             ${
                               q.archived
-                                ? `<button class="btn btn-primary btn-sm" data-action="restore-question" data-id="${escapeHtml(q.id)}" type="button">恢復啟用</button>`
+                                ? `
+                                  <button class="btn btn-primary btn-sm" data-action="restore-question" data-id="${escapeHtml(q.id)}" type="button">恢復啟用</button>
+                                  <button class="btn btn-danger-outline btn-sm" data-action="delete-question" data-id="${escapeHtml(q.id)}" type="button">永久刪除</button>
+                                `
                                 : `
                                   <button class="btn btn-secondary btn-sm" data-action="toggle-bank-flag" data-id="${escapeHtml(q.id)}" type="button">
                                     ${q.flagged ? '取消待修標記' : '標記待修'}
@@ -1469,7 +1884,6 @@ export function renderBankView(store, bankState) {
                                   <button class="btn btn-secondary btn-sm" data-action="archive-question" data-id="${escapeHtml(q.id)}" type="button">封存停用</button>
                                 `
                             }
-                            <button class="btn btn-danger-outline btn-sm" data-action="delete-question" data-id="${escapeHtml(q.id)}" type="button">永久刪除</button>
                           </div>
                         </div>
                       `
@@ -1480,22 +1894,84 @@ export function renderBankView(store, bankState) {
             })
             .join('');
 
+    const floatingBarHtml =
+      selectMode && selectedCount > 0
+        ? `
+          <div class="bank-floating-bar" role="region" aria-label="批次操作工具列">
+            <div class="bank-floating-inner">
+              <div class="bank-floating-count">
+                已選 <strong>${selectedCount}</strong> 題
+              </div>
+              <div class="bank-floating-actions">
+                <button class="btn btn-ghost btn-sm" data-action="bank-clear-selection" type="button">取消</button>
+                ${
+                  statusFilter === 'archived'
+                    ? `
+                      <button class="btn btn-secondary btn-sm" data-action="bank-batch-restore" type="button">批次恢復</button>
+                      <button class="btn btn-danger btn-sm" data-action="bank-batch-delete" type="button">批次永久刪除</button>
+                    `
+                    : `
+                      <button class="btn btn-primary btn-sm" data-action="bank-batch-archive" type="button">批次封存（${selectedCount} 題）</button>
+                    `
+                }
+              </div>
+            </div>
+          </div>
+        `
+        : '';
+
+    const groupOptionsHtml =
+      groups.length > 0
+        ? `
+          <optgroup label="整個大科（跨單元）">
+            ${groups
+              .map((g) => {
+                const val = `group:${g.group}`;
+                return `<option value="${escapeHtml(val)}" ${activeSubject === val ? 'selected' : ''}>${escapeHtml(g.group)}（全部 ${g.count} 題）</option>`;
+              })
+              .join('')}
+          </optgroup>
+        `
+        : '';
+
+    const unitOptionsHtml =
+      subjects.length > 0
+        ? `
+          <optgroup label="指定科目／單元">
+            ${subjects
+              .map(
+                (s) =>
+                  `<option value="${escapeHtml(s.subject)}" ${activeSubject === s.subject ? 'selected' : ''}>${escapeHtml(s.subject)}（${s.count} 題）</option>`
+              )
+              .join('')}
+          </optgroup>
+        `
+        : '';
+
     contentHtml = `
-      <div class="stack-md">
+      <div class="stack-md ${selectMode && selectedCount > 0 ? 'has-floating-bar' : ''}">
+        <input type="file" id="bank-attach-image-input" accept="image/*" class="hidden" />
         <section class="card stack-sm">
-          <div class="pill-list">
-            <button class="pill ${statusFilter === 'active' ? 'active' : ''}" data-action="bank-status-filter" data-val="active" type="button">
-              啟用中 <span class="pill-count">${active.length}</span>
-            </button>
-            <button class="pill ${statusFilter === 'flagged' ? 'active' : ''}" data-action="bank-status-filter" data-val="flagged" type="button">
-              ⚑ 待修清單 <span class="pill-count">${flaggedAll.length}</span>
-            </button>
-            <button class="pill ${statusFilter === 'archived' ? 'active' : ''}" data-action="bank-status-filter" data-val="archived" type="button">
-              已封存 <span class="pill-count">${archivedAll.length}</span>
+          <div class="bank-status-row">
+            <div class="pill-list">
+              <button class="pill ${statusFilter === 'active' ? 'active' : ''}" data-action="bank-status-filter" data-val="active" type="button">
+                啟用中 <span class="pill-count">${active.length}</span>
+              </button>
+              <button class="pill ${statusFilter === 'flagged' ? 'active' : ''}" data-action="bank-status-filter" data-val="flagged" type="button">
+                ⚑ 待修清單 <span class="pill-count">${flaggedAll.length}</span>
+              </button>
+              <button class="pill ${statusFilter === 'archived' ? 'active' : ''}" data-action="bank-status-filter" data-val="archived" type="button">
+                已封存 <span class="pill-count">${archivedAll.length}</span>
+              </button>
+            </div>
+            <button class="btn-manage-toggle ${selectMode ? 'is-active' : ''}" data-action="toggle-bank-select-mode" type="button" aria-pressed="${selectMode}" ${basePool.length === 0 ? 'disabled' : ''}>
+              ${selectMode ? '✕ 結束選取' : '☑ 批次選取'}
             </button>
           </div>
 
+          ${malformedBannerHtml}
           ${flaggedActionsHtml}
+          ${archivedGuideHtml}
 
           <div class="field">
             <label for="bank-search">搜尋題庫</label>
@@ -1503,11 +1979,10 @@ export function renderBankView(store, bankState) {
           </div>
 
           <div class="btn-row">
-            <select id="bank-subject-select" class="select" aria-label="篩選科目">
+            <select id="bank-subject-select" class="select" aria-label="篩選科目或單元">
               <option value="all">全部科目（${basePool.length} 題）</option>
-              ${subjects
-                .map((s) => `<option value="${escapeHtml(s)}" ${activeSubject === s ? 'selected' : ''}>${escapeHtml(s)}</option>`)
-                .join('')}
+              ${groupOptionsHtml}
+              ${unitOptionsHtml}
             </select>
             <select id="bank-type-select" class="select" aria-label="篩選題型">
               <option value="all" ${bankState.type === 'all' ? 'selected' : ''}>全部題型</option>
@@ -1517,26 +1992,35 @@ export function renderBankView(store, bankState) {
             </select>
           </div>
 
-          ${
-            statusFilter === 'active'
-              ? `
-                <div class="btn-row">
+          <div class="btn-row">
+            ${scopeActionButtonsHtml}
+            ${
+              statusFilter === 'active'
+                ? `
                   <button class="btn btn-secondary btn-sm" data-action="reset-mastered-filtered" type="button" ${masteredInFilter === 0 ? 'disabled' : ''}>
                     重設已掌握（${masteredInFilter} 題）以便重刷
                   </button>
                   <button class="btn btn-secondary btn-sm" data-action="export-backup-json" type="button" ${active.length === 0 ? 'disabled' : ''}>
                     下載題庫 JSON 備份
                   </button>
-                </div>
-              `
-              : ''
-          }
+                `
+                : ''
+            }
+          </div>
+
+          ${selectModeBarHtml}
         </section>
 
         <section class="stack-sm">
-          ${filtered.length > 120 ? `<p class="helper-text">共 ${filtered.length} 題，目前顯示前 120 題，請使用上方搜尋縮小範圍。</p>` : ''}
+          ${
+            filtered.length > 120
+              ? `<p class="helper-text">共 ${filtered.length} 題，畫面目前顯示前 120 題${selectMode ? '（點擊「全選目前篩選」仍會選取全部 ' + filtered.length + ' 題）' : '，請使用上方搜尋縮小範圍'}。</p>`
+              : ''
+          }
           ${listHtml}
         </section>
+
+        ${floatingBarHtml}
       </div>
     `;
   }
@@ -1554,6 +2038,75 @@ export function renderBankView(store, bankState) {
   `;
 }
 
+export function getBankFilteredQuestions(store, bankState) {
+  const active = store.getActiveQuestions();
+  const flaggedAll = store.getFlaggedQuestions();
+  const archivedAll = store.getArchivedQuestions();
+  const malformedAll = store.getMalformedActiveQuestions();
+  const statusFilter = bankState.statusFilter || 'active';
+  const basePool =
+    statusFilter === 'flagged' ? flaggedAll : statusFilter === 'archived' ? archivedAll : active;
+
+  const groupMap = new Map();
+  const subjectMap = new Map();
+  for (const q of basePool) {
+    const { group, full } = parseSubject(q.subject);
+    groupMap.set(group, (groupMap.get(group) || 0) + 1);
+    subjectMap.set(full, (subjectMap.get(full) || 0) + 1);
+  }
+
+  const groups = Array.from(groupMap.entries())
+    .map(([group, count]) => ({ group, count }))
+    .sort((a, b) => a.group.localeCompare(b.group, 'zh-Hant'));
+  const subjects = Array.from(subjectMap.entries())
+    .map(([subject, count]) => ({ subject, count }))
+    .sort((a, b) => a.subject.localeCompare(b.subject, 'zh-Hant'));
+
+  const validValues = new Set([
+    'all',
+    ...groups.map((g) => `group:${g.group}`),
+    ...subjects.map((s) => s.subject)
+  ]);
+  const activeSubject = validValues.has(bankState.subject) ? bankState.subject : 'all';
+  const activeScopeLabel =
+    activeSubject === 'all'
+      ? '全部科目'
+      : activeSubject.startsWith('group:')
+        ? `${activeSubject.slice(6)}（整科）`
+        : activeSubject;
+
+  const query = (bankState.search || '').trim().toLowerCase();
+  const onlyMalformed = statusFilter === 'active' && Boolean(bankState.malformedOnly) && malformedAll.length > 0;
+
+  const filtered = basePool.filter((q) => {
+    if (onlyMalformed && isQuestionStructurallyComplete(q)) return false;
+    if (activeSubject !== 'all') {
+      if (activeSubject.startsWith('group:')) {
+        if (parseSubject(q.subject).group !== activeSubject.slice(6)) return false;
+      } else if (q.subject !== activeSubject) {
+        return false;
+      }
+    }
+    if (bankState.type !== 'all' && q.type !== bankState.type) return false;
+    if (query) {
+      const hay = `${q.id} ${q.subject} ${q.question} ${q.answer} ${q.flagReason || ''} ${(q.blanks || []).join(' ')} ${(q.pairs || []).map((p) => p.left + p.right).join(' ')}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  return {
+    statusFilter,
+    basePool,
+    groups,
+    subjects,
+    activeSubject,
+    activeScopeLabel,
+    filtered,
+    malformedAll
+  };
+}
+
 /* ============================================================
    5. SETTINGS VIEW
    ============================================================ */
@@ -1563,6 +2116,7 @@ export function renderSettingsView(store, syncInfo) {
     ? new Date(store.meta.lastSyncAt).toLocaleString('zh-TW', { hour12: false })
     : '尚未同步';
   const intervalsText = (s.srsIntervals || [1, 3, 7, 14, 30]).join(', ');
+  const tombstones = store.getTombstoneCounts();
 
   return `
     <div class="stack-md">
@@ -1615,7 +2169,7 @@ export function renderSettingsView(store, syncInfo) {
       <!-- Google Apps Script Sync -->
       <section class="card stack-sm">
         <h2 class="section-title" style="margin:0;">Google Sheets 跨裝置雙向同步</h2>
-        <p class="helper-text">將你部署好的 Google Apps Script Web App 網址貼在下方。開啟 App、<strong>每累積作答 5 題</strong>、結束返回首頁、切至背景或匯入／封存題目時，會自動背景合併最新進度（單題 <code>updatedAt</code> 自動比對不互蓋）。</p>
+        <p class="helper-text">將你部署好的 Google Apps Script Web App 網址貼在下方。開啟 App、<strong>每累積作答 5 題</strong>、結束返回首頁、切至背景或匯入／封存／刪除題目時，會自動背景合併最新進度（單題 <code>updatedAt</code> 自動比對不互蓋，並具備選項／配對防毒自癒保護）。</p>
 
         <div class="field">
           <label for="gas-url-input">Google Apps Script Web App URL</label>
@@ -1638,7 +2192,7 @@ export function renderSettingsView(store, syncInfo) {
           <div>尚未同步變更：<strong>${store.meta.pendingChanges || 0} 筆</strong></div>
           ${syncInfo.lastMessage ? `<div>同步訊息：${escapeHtml(syncInfo.lastMessage)}</div>` : ''}
           <div style="padding-top:4px;font-size:12px;">
-            提示：專案內已提供新版 <code>gas/Code.gs</code>，更新部署後試算表會自動補齊 <code>nextReviewAt</code>、<code>intervalDays</code>、<code>archived</code>、<code>flagged</code>、<code>flagReason</code> 欄位，不影響既有資料。
+            提示：專案內已提供新版 <code>gas/Code.gs (v5)</code>，更新部署後試算表會自動補齊 <code>images</code>、<code>explanationImages</code> 與 <code>Progress.deleted</code> 同步墓碑欄位，提供選項防毒自癒、圖床上傳與雲端墓碑實體瘦身功能（首次含圖床部署需授權 Drive 存取一次）。
           </div>
         </div>
       </section>
@@ -1654,6 +2208,16 @@ export function renderSettingsView(store, syncInfo) {
         <div class="btn-row">
           <button class="btn btn-secondary" data-action="export-backup-json" type="button">下載題庫 JSON 備份</button>
           <button class="btn btn-secondary" data-action="reset-all-mastered" type="button">重設全部已掌握題目</button>
+        </div>
+        <div class="card-soft stack-xs" style="font-size:12.5px;color:var(--muted);">
+          <div>
+            <strong>雲端已刪墓碑列瘦身</strong>：目前本機紀錄 <strong>${tombstones.questions}</strong> 筆已刪題目墓碑、<strong>${tombstones.progress}</strong> 筆已刪進度墓碑。請於筆電與平板皆同步完成後再執行清理，避免離線裝置復活舊題（絕不動 Google Drive 圖片原檔）。
+          </div>
+          <div>
+            <button class="btn btn-secondary btn-sm" data-action="purge-tombstones" type="button">
+              清除雲端與本機已刪墓碑列${tombstones.total > 0 ? `（本機 ${tombstones.total} 筆）` : ''}
+            </button>
+          </div>
         </div>
         <div style="padding-top:4px;">
           <button class="btn btn-danger-outline btn-block" data-action="reset-all-progress" type="button">清空全部作答紀錄與連對進度</button>

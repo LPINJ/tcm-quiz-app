@@ -31,7 +31,7 @@ export function parseSubject(subject = '') {
  * Brand-new unattempted questions (attempts === 0) are excluded.
  */
 export function isMistakeQuestion(progress) {
-  if (!progress) return false;
+  if (!progress || progress.deleted) return false;
   return Boolean((progress.isWrong && progress.streak === 0) || progress.unfamiliar);
 }
 
@@ -39,7 +39,7 @@ export function isMistakeQuestion(progress) {
  * Brand-new question that has never been attempted.
  */
 export function isNewQuestion(progress) {
-  return !progress || !(progress.attempts > 0);
+  return !progress || progress.deleted || !(progress.attempts > 0);
 }
 
 /**
@@ -48,7 +48,7 @@ export function isNewQuestion(progress) {
  * remain treated as mastered (not due) until reset or practiced in free mode.
  */
 export function isDueQuestion(progress, nowMs = Date.now()) {
-  if (!progress || !(progress.attempts > 0)) return true;
+  if (!progress || progress.deleted || !(progress.attempts > 0)) return true;
   if (!progress.nextReviewAt) {
     return progress.status !== 'mastered';
   }
@@ -61,14 +61,14 @@ export function isDueQuestion(progress, nowMs = Date.now()) {
  * Attempted question that is currently due for review.
  */
 export function isDueReviewQuestion(progress, nowMs = Date.now()) {
-  return Boolean(progress && progress.attempts > 0 && isDueQuestion(progress, nowMs));
+  return Boolean(progress && !progress.deleted && progress.attempts > 0 && isDueQuestion(progress, nowMs));
 }
 
 /**
  * Mastered question that is currently NOT due (solidly retained).
  */
 export function isRetainedMastered(progress, nowMs = Date.now()) {
-  return Boolean(progress && progress.status === 'mastered' && !isDueQuestion(progress, nowMs));
+  return Boolean(progress && !progress.deleted && progress.status === 'mastered' && !isDueQuestion(progress, nowMs));
 }
 
 export function formatIntervalLabel(days) {
@@ -98,7 +98,8 @@ export function getSubjectHierarchy(activeQuestions, progressMap = null, nowMs =
   const accumulate = (bucket, q) => {
     bucket.count += 1;
     if (!progressMap) return;
-    const p = progressMap[q.id];
+    const rawP = progressMap[q.id];
+    const p = rawP && !rawP.deleted ? rawP : null;
     if (isNewQuestion(p)) {
       bucket.newCount += 1;
     } else if (isDueQuestion(p, nowMs)) {
@@ -152,7 +153,8 @@ export function filterQuestions(activeQuestions, progressMap, filters, nowMs = D
   const typeSet = selectedTypes.length > 0 ? new Set(selectedTypes) : null;
 
   return activeQuestions.filter((q) => {
-    const p = progressMap[q.id] || createEmptyProgress(q.id);
+    const rawP = progressMap[q.id];
+    const p = rawP && !rawP.deleted ? rawP : createEmptyProgress(q.id);
 
     if (subjectSet && !subjectSet.has(q.subject)) return false;
     if (typeSet && !typeSet.has(q.type)) return false;
@@ -203,7 +205,8 @@ export function buildQuizQueue(filteredQuestions, progressMap, limit = 0, nowMs 
   const tiers = [[], [], [], [], [], []];
 
   for (const q of filteredQuestions) {
-    const p = progressMap[q.id] || createEmptyProgress(q.id);
+    const rawP = progressMap[q.id];
+    const p = rawP && !rawP.deleted ? rawP : createEmptyProgress(q.id);
     if (p.isWrong && p.streak === 0) {
       tiers[0].push({ q, source: 'due' });
     } else if (p.unfamiliar) {
@@ -480,7 +483,8 @@ export function computeOverallStats(activeQuestions, progressMap, nowMs = Date.n
   let mistakes = 0;
 
   for (const q of activeQuestions) {
-    const p = progressMap[q.id];
+    const rawP = progressMap[q.id];
+    const p = rawP && !rawP.deleted ? rawP : null;
     if (p?.status === 'mastered') masteredAll += 1;
     if (isMistakeQuestion(p)) mistakes += 1;
 

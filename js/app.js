@@ -11,10 +11,12 @@ import {
   getSubjectHierarchy,
   isMistakeQuestion,
   isMultiSelectMcq,
+  parseSubject,
   requeueInSession,
   shuffleMatchRightOrder
 } from './engine.js';
-import { syncWithGas, testGasConnection } from './sync.js';
+import { purgeTombstonesWithGas, syncWithGas, testGasConnection, uploadImageToGas } from './sync.js';
+import { compressImageFileForUpload } from './image.js';
 import {
   SAMPLE_IMPORT_TEMPLATE,
   buildFlaggedTextList,
@@ -23,6 +25,8 @@ import {
   copyTextToClipboard
 } from './export.js';
 import {
+  escapeHtml,
+  getBankFilteredQuestions,
   renderBankView,
   renderHomeView,
   renderMistakesView,
@@ -39,6 +43,7 @@ const state = {
     freePractice: false,
     selectedSubjects: [],
     showAllUnits: false,
+    manageMode: false,
     selectedTypes: [],
     limit: 20
   },
@@ -56,7 +61,16 @@ const state = {
     previewFileName: '',
     importPreview: null,
     lastImportResult: null,
+    driveUploadOpen: false,
+    uploadingImages: false,
+    uploadStatusText: '',
+    uploadedImages: [],
+    attachingQuestionId: '',
+    attachingTarget: 'stem',
     statusFilter: 'active', // 'active' | 'flagged' | 'archived'
+    malformedOnly: false,
+    selectMode: false,
+    selectedIds: new Set(),
     search: '',
     subject: 'all',
     type: 'all',
@@ -80,6 +94,302 @@ const syncBtnLabel = document.getElementById('sync-btn-label');
 const pendingBadge = document.getElementById('pending-badge');
 const navMistakesBadge = document.getElementById('nav-mistakes-badge');
 const toastContainer = document.getElementById('toast-container');
+const lightboxEl = document.getElementById('image-lightbox');
+const lightboxImg = document.getElementById('lightbox-img');
+const lightboxTitle = document.getElementById('lightbox-title');
+const lightboxCaption = document.getElementById('lightbox-caption');
+const lightboxCloseBtn = document.getElementById('lightbox-close-btn');
+
+const confirmModalEl = document.getElementById('confirm-modal');
+const confirmDialogCard = document.getElementById('confirm-dialog-card');
+const confirmBadgeEl = document.getElementById('confirm-modal-badge');
+const confirmTitleEl = document.getElementById('confirm-modal-title');
+const confirmSummaryEl = document.getElementById('confirm-modal-summary');
+const confirmDescEl = document.getElementById('confirm-modal-desc');
+const confirmNoteEl = document.getElementById('confirm-modal-note');
+const confirmCheckWrapEl = document.getElementById('confirm-modal-check-wrap');
+const confirmCheckboxEl = document.getElementById('confirm-modal-checkbox');
+const confirmCheckLabelEl = document.getElementById('confirm-modal-check-label');
+const confirmCancelBtn = document.getElementById('confirm-modal-cancel');
+const confirmOkBtn = document.getElementById('confirm-modal-ok');
+const confirmCloseBtn = document.getElementById('confirm-modal-close');
+
+let activeConfirmResolver = null;
+
+function closeConfirmDialog(confirmed = false) {
+  if (!confirmModalEl || confirmModalEl.classList.contains('hidden')) return;
+  confirmModalEl.classList.add('hidden');
+  if (!lightboxEl || lightboxEl.classList.contains('hidden')) {
+    document.body.style.overflow = '';
+  }
+  const resolver = activeConfirmResolver;
+  activeConfirmResolver = null;
+  if (resolver) resolver(Boolean(confirmed));
+}
+
+function openConfirmDialog({
+  badge = '確認操作',
+  title = '確認執行',
+  summaryHtml = '',
+  description = '',
+  note = '',
+  danger = false,
+  requireCheckbox = false,
+  checkboxLabel = '',
+  confirmLabel = '確認執行',
+  cancelLabel = '取消'
+} = {}) {
+  if (!confirmModalEl) return Promise.resolve(false);
+  if (activeConfirmResolver) {
+    closeConfirmDialog(false);
+  }
+
+  confirmDialogCard?.classList.toggle('is-danger', Boolean(danger));
+  if (confirmBadgeEl) confirmBadgeEl.textContent = badge;
+  if (confirmTitleEl) confirmTitleEl.textContent = title;
+  if (confirmSummaryEl) {
+    confirmSummaryEl.innerHTML = summaryHtml;
+    confirmSummaryEl.classList.toggle('hidden', !summaryHtml);
+  }
+  if (confirmDescEl) confirmDescEl.textContent = description;
+  if (confirmNoteEl) {
+    confirmNoteEl.textContent = note;
+    confirmNoteEl.classList.toggle('hidden', !note);
+  }
+
+  if (confirmCheckWrapEl && confirmCheckboxEl && confirmCheckLabelEl) {
+    confirmCheckboxEl.checked = false;
+    confirmCheckLabelEl.textContent = checkboxLabel || '';
+    confirmCheckWrapEl.classList.toggle('hidden', !requireCheckbox);
+  }
+
+  if (confirmCancelBtn) confirmCancelBtn.textContent = cancelLabel;
+  if (confirmOkBtn) {
+    confirmOkBtn.textContent = confirmLabel;
+    confirmOkBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+    confirmOkBtn.disabled = Boolean(requireCheckbox);
+  }
+
+  confirmModalEl.classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+
+  return new Promise((resolve) => {
+    activeConfirmResolver = resolve;
+  });
+}
+
+if (confirmCheckboxEl && confirmOkBtn) {
+  confirmCheckboxEl.addEventListener('change', () => {
+    if (!confirmCheckWrapEl?.classList.contains('hidden')) {
+      confirmOkBtn.disabled = !confirmCheckboxEl.checked;
+    }
+  });
+}
+if (confirmCancelBtn) confirmCancelBtn.addEventListener('click', () => closeConfirmDialog(false));
+if (confirmCloseBtn) confirmCloseBtn.addEventListener('click', () => closeConfirmDialog(false));
+if (confirmOkBtn) {
+  confirmOkBtn.addEventListener('click', () => {
+    if (!confirmOkBtn.disabled) closeConfirmDialog(true);
+  });
+}
+if (confirmModalEl) {
+  confirmModalEl.addEventListener('click', (e) => {
+    if (e.target === confirmModalEl) closeConfirmDialog(false);
+  });
+}
+
+function buildAffectedSummaryHtml(questionsList = [], scopeLabel = '', actionVerb = '處理') {
+  const list = questionsList || [];
+  const total = list.length;
+  const bySubject = new Map();
+  let imgBoundCount = 0;
+  for (const q of list) {
+    const subj = q.subject || '未分類';
+    bySubject.set(subj, (bySubject.get(subj) || 0) + 1);
+    if ((q.images?.length || 0) + (q.explanationImages?.length || 0) > 0) {
+      imgBoundCount += 1;
+    }
+  }
+  const entries = Array.from(bySubject.entries()).sort((a, b) => b[1] - a[1]);
+  const headline = scopeLabel
+    ? `即將${actionVerb}「${escapeHtml(scopeLabel)}」共 <strong>${total}</strong> 題`
+    : entries.length === 1
+      ? `即將${actionVerb}「${escapeHtml(entries[0][0])}」共 <strong>${total}</strong> 題`
+      : `即將${actionVerb}跨 ${entries.length} 個科目／單元，共 <strong>${total}</strong> 題`;
+
+  const breakdownHtml =
+    entries.length > 1
+      ? `
+        <ul class="confirm-breakdown">
+          ${entries
+            .slice(0, 6)
+            .map(([subj, cnt]) => `<li><span>${escapeHtml(subj)}</span><strong>${cnt} 題</strong></li>`)
+            .join('')}
+          ${entries.length > 6 ? `<li class="more">…以及其餘 ${entries.length - 6} 個科目／單元</li>` : ''}
+        </ul>
+      `
+      : '';
+
+  const imgNoteHtml =
+    imgBoundCount > 0
+      ? `<div class="confirm-img-chip">🖼 含 ${imgBoundCount} 題綁定圖片（絕不刪除 Google Drive 原檔）</div>`
+      : '';
+
+  return `<div class="confirm-summary-head">${headline}</div>${breakdownHtml}${imgNoteHtml}`;
+}
+
+function pruneEmptyHomeSelectedSubjects() {
+  const activeSubjects = new Set(store.getActiveQuestions().map((q) => q.subject));
+  state.homeFilters.selectedSubjects = (state.homeFilters.selectedSubjects || []).filter((s) =>
+    activeSubjects.has(s)
+  );
+}
+
+async function executeBatchArchiveWithConfirm({ questions, scopeLabel = '', onDone = null }) {
+  const list = (questions || []).filter((q) => q && !q.deleted && !q.archived);
+  if (list.length === 0) {
+    showToast('目前沒有可封存的題目', 'err');
+    return false;
+  }
+
+  const ok = await openConfirmDialog({
+    badge: '可復原封存',
+    title: '確認封存題目',
+    summaryHtml: buildAffectedSummaryHtml(list, scopeLabel, '封存'),
+    description: '封存後這些題目將立即移出刷題池與首頁統計，原本的連對進度、錯題紀錄與遺忘曲線排程會完整保留，隨時可在「題庫管理 → 已封存」一鍵恢復。',
+    danger: false,
+    requireCheckbox: false,
+    confirmLabel: `確認封存（${list.length} 題）`
+  });
+  if (!ok) return false;
+
+  const res = store.archiveQuestionsByIds(list.map((q) => q.id));
+  if (res.count === 0) return false;
+
+  pruneEmptyHomeSelectedSubjects();
+  if (onDone) onDone(res);
+  render();
+  runSync({ silent: true });
+
+  const archivedIds = res.ids;
+  showToast(`已封存 ${res.count} 題並排入雲端同步`, 'ok', {
+    duration: 5500,
+    actionLabel: '復原',
+    onAction: () => {
+      const restored = store.restoreQuestionsByIds(archivedIds);
+      if (restored.count > 0) {
+        showToast(`已復原剛剛封存的 ${restored.count} 題`, 'ok');
+        render();
+        runSync({ silent: true });
+      }
+    }
+  });
+  return true;
+}
+
+async function executeBatchRestore({ questions, scopeLabel = '', onDone = null }) {
+  const list = (questions || []).filter((q) => q && !q.deleted && q.archived);
+  if (list.length === 0) {
+    showToast('目前沒有可恢復的已封存題目', 'err');
+    return false;
+  }
+
+  const ok = await openConfirmDialog({
+    badge: '恢復啟用',
+    title: '確認恢復已封存題目',
+    summaryHtml: buildAffectedSummaryHtml(list, scopeLabel, '恢復啟用'),
+    description: '恢復後這些題目會重新回到刷題池，並延續原本保留的連對進度與複習排程。',
+    danger: false,
+    requireCheckbox: false,
+    confirmLabel: `確認恢復（${list.length} 題）`
+  });
+  if (!ok) return false;
+
+  const res = store.restoreQuestionsByIds(list.map((q) => q.id));
+  if (res.count === 0) return false;
+  if (onDone) onDone(res);
+  showToast(`已恢復啟用 ${res.count} 題`, 'ok');
+  render();
+  runSync({ silent: true });
+  return true;
+}
+
+async function executeBatchDeleteWithConfirm({ questions, scopeLabel = '', onDone = null }) {
+  const list = (questions || []).filter((q) => q && !q.deleted);
+  if (list.length === 0) {
+    showToast('目前沒有可永久刪除的題目', 'err');
+    return false;
+  }
+
+  const ok = await openConfirmDialog({
+    badge: '不可逆操作',
+    title: '確認永久刪除題目',
+    summaryHtml: buildAffectedSummaryHtml(list, scopeLabel, '永久刪除'),
+    description: '永久刪除後無法復原，這些題目與對應的作答進度將以輕量墓碑同步至 Google Sheets，確保筆電與平板再次同步時不會復活。',
+    note: '🛡 圖片安全保護：刪除題目只會解除圖片網址綁定，絕對不會刪除你的 Google Drive 圖庫原檔。',
+    danger: true,
+    requireCheckbox: true,
+    checkboxLabel: `我了解這將永久移除上述 ${list.length} 題與其作答紀錄且無法復原`,
+    confirmLabel: `確認永久刪除（${list.length} 題）`
+  });
+  if (!ok) return false;
+
+  const res = store.deleteQuestionsByIds(list.map((q) => q.id));
+  if (res.count === 0) return false;
+
+  pruneEmptyHomeSelectedSubjects();
+  if (onDone) onDone(res);
+  showToast(`已永久刪除 ${res.count} 題（已同步標記跨裝置不復活）`, 'ok');
+  render();
+  runSync({ silent: true });
+  return true;
+}
+
+function openLightbox({ src, fallback = '', title = '圖片檢視', caption = '' }) {
+  if (!lightboxEl || !lightboxImg || !src) return;
+  lightboxImg.dataset.fallbackSrc = fallback || '';
+  lightboxImg.dataset.usedFallback = '';
+  lightboxImg.src = src;
+  lightboxImg.alt = caption || title || '圖片檢視';
+  if (lightboxTitle) lightboxTitle.textContent = title || '圖片檢視';
+  if (lightboxCaption) {
+    if (caption) {
+      lightboxCaption.textContent = caption;
+      lightboxCaption.classList.remove('hidden');
+    } else {
+      lightboxCaption.textContent = '';
+      lightboxCaption.classList.add('hidden');
+    }
+  }
+  lightboxEl.classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+}
+
+function closeLightbox() {
+  if (!lightboxEl || lightboxEl.classList.contains('hidden')) return;
+  lightboxEl.classList.add('hidden');
+  if (lightboxImg) lightboxImg.removeAttribute('src');
+  if (!confirmModalEl || confirmModalEl.classList.contains('hidden')) {
+    document.body.style.overflow = '';
+  }
+}
+
+if (lightboxCloseBtn) {
+  lightboxCloseBtn.addEventListener('click', closeLightbox);
+}
+if (lightboxEl) {
+  lightboxEl.addEventListener('click', (e) => {
+    if (e.target === lightboxEl) closeLightbox();
+  });
+}
+if (lightboxImg) {
+  lightboxImg.addEventListener('error', () => {
+    if (lightboxImg.dataset.fallbackSrc && !lightboxImg.dataset.usedFallback) {
+      lightboxImg.dataset.usedFallback = '1';
+      lightboxImg.src = lightboxImg.dataset.fallbackSrc;
+    }
+  });
+}
 
 function showToast(message, variant = 'default', { actionLabel = '', onAction = null, duration = 2800 } = {}) {
   const el = document.createElement('div');
@@ -466,6 +776,27 @@ document.addEventListener('click', (e) => {
   }
 });
 
+// Automatic Google Drive fallback + clear error UI when an embedded image fails to load
+mainEl.addEventListener(
+  'error',
+  (e) => {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG') return;
+    const fallback = img.dataset.fallbackSrc || '';
+    if (fallback && !img.dataset.usedFallback) {
+      img.dataset.usedFallback = '1';
+      img.src = fallback;
+      return;
+    }
+    const fig = img.closest('.q-image-figure');
+    if (fig) {
+      fig.querySelector('.q-image-trigger')?.classList.add('hidden');
+      fig.querySelector('.q-image-error')?.classList.remove('hidden');
+    }
+  },
+  true
+);
+
 mainEl.addEventListener('click', async (e) => {
   // Ignore clicks on modal backdrop if they originated inside modal card
   if (e.target.closest('[data-stop-propagation="true"]') && !e.target.closest('[data-action]')) {
@@ -475,6 +806,98 @@ mainEl.addEventListener('click', async (e) => {
   const target = e.target.closest('[data-action]');
   if (!target) return;
   const action = target.dataset.action;
+
+  // Image Lightbox & Retry
+  if (action === 'open-lightbox') {
+    openLightbox({
+      src: target.dataset.src || '',
+      fallback: target.dataset.fallback || '',
+      title: target.dataset.title || '圖片檢視',
+      caption: target.dataset.caption || ''
+    });
+    return;
+  }
+
+  if (action === 'retry-image') {
+    const fig = target.closest('.q-image-figure');
+    const img = fig?.querySelector('.q-image-el');
+    if (fig && img) {
+      const primary = img.dataset.primarySrc || img.src;
+      img.dataset.usedFallback = '';
+      fig.querySelector('.q-image-error')?.classList.add('hidden');
+      fig.querySelector('.q-image-trigger')?.classList.remove('hidden');
+      if (/^https?:\/\//i.test(primary)) {
+        const sep = primary.includes('?') ? '&' : '?';
+        img.src = `${primary}${sep}_r=${Date.now()}`;
+      } else {
+        img.src = primary;
+      }
+    }
+    return;
+  }
+
+  if (action === 'copy-uploaded-url') {
+    const idx = Number(target.dataset.index);
+    const item = state.bankState.uploadedImages[idx];
+    if (!item?.url) return;
+    const ok = await copyTextToClipboard(item.url);
+    showToast(ok ? '已複製圖片直連網址' : '複製失敗', ok ? 'ok' : 'err');
+    return;
+  }
+
+  if (action === 'copy-uploaded-json') {
+    const idx = Number(target.dataset.index);
+    const item = state.bankState.uploadedImages[idx];
+    if (!item?.url) return;
+    const snippet = `"image": ${JSON.stringify(item.url)}`;
+    const ok = await copyTextToClipboard(snippet);
+    showToast(ok ? '已複製 JSON 圖片欄位片段' : '複製失敗', ok ? 'ok' : 'err');
+    return;
+  }
+
+  if (action === 'trigger-attach-image') {
+    const id = target.dataset.id;
+    const imgTarget = target.dataset.target === 'explanation' ? 'explanation' : 'stem';
+    if (!id) return;
+
+    if (store.settings.gasUrl && store.settings.gasUrl.trim()) {
+      state.bankState.attachingQuestionId = id;
+      state.bankState.attachingTarget = imgTarget;
+      const fileInput = document.getElementById('bank-attach-image-input');
+      if (fileInput) {
+        fileInput.value = '';
+        fileInput.click();
+      }
+      return;
+    }
+
+    // Local fallback when GAS URL is not configured: allow pasting a URL directly
+    const label = imgTarget === 'explanation' ? '解析圖片' : '題幹圖片';
+    const rawUrl = prompt(`尚未設定 Google Drive 上傳網址，請直接貼上${label}網址（支援 Google Drive 分享連結或相對路徑）：`, '');
+    if (!rawUrl || !rawUrl.trim()) return;
+    const caption = prompt('圖片說明（選填，留空可省略）：', '') || '';
+    const res = store.addQuestionImage(id, imgTarget, { url: rawUrl.trim(), caption: caption.trim() });
+    if (res.ok) {
+      showToast(`已綁定${label}`, 'ok');
+      render();
+    } else {
+      showToast(res.error || '圖片網址不合法', 'err');
+    }
+    return;
+  }
+
+  if (action === 'remove-question-image') {
+    const id = target.dataset.id;
+    const imgTarget = target.dataset.target === 'explanation' ? 'explanation' : 'stem';
+    const idx = Number(target.dataset.index);
+    if (!confirm('確定要從此題移除這張圖片嗎？（不會刪除雲端硬碟原檔）')) return;
+    if (store.removeQuestionImage(id, imgTarget, idx)) {
+      showToast('已移除圖片', 'ok');
+      render();
+      runSync({ silent: true });
+    }
+    return;
+  }
 
   // Navigation
   if (action === 'go-tab') {
@@ -521,6 +944,48 @@ mainEl.addEventListener('click', async (e) => {
     return;
   }
 
+  if (action === 'toggle-home-manage') {
+    state.homeFilters.manageMode = !state.homeFilters.manageMode;
+    render();
+    return;
+  }
+
+  if (action === 'go-bank-archived') {
+    state.homeFilters.manageMode = false;
+    state.tab = 'bank';
+    state.bankState.subtab = 'manage';
+    state.bankState.statusFilter = 'archived';
+    state.bankState.subject = 'all';
+    state.bankState.selectMode = false;
+    state.bankState.selectedIds.clear();
+    render();
+    return;
+  }
+
+  if (action === 'home-archive-group') {
+    const groupName = target.dataset.group || '';
+    if (!groupName) return;
+    const matched = store
+      .getActiveQuestions()
+      .filter((q) => parseSubject(q.subject).group === groupName);
+    await executeBatchArchiveWithConfirm({
+      questions: matched,
+      scopeLabel: `${groupName}（整科）`
+    });
+    return;
+  }
+
+  if (action === 'home-archive-unit') {
+    const subjectFull = target.dataset.subject || '';
+    if (!subjectFull) return;
+    const matched = store.getActiveQuestions().filter((q) => q.subject === subjectFull);
+    await executeBatchArchiveWithConfirm({
+      questions: matched,
+      scopeLabel: subjectFull
+    });
+    return;
+  }
+
   if (action === 'toggle-subject-group') {
     const groupName = target.dataset.val;
     const hierarchy = getSubjectHierarchy(store.getActiveQuestions());
@@ -563,6 +1028,7 @@ mainEl.addEventListener('click', async (e) => {
   }
 
   if (action === 'start-quiz') {
+    state.homeFilters.manageMode = false;
     const matched = filterQuestions(store.getActiveQuestions(), store.progress, state.homeFilters);
     startQuizFromFiltered(matched, state.homeFilters.limit);
     return;
@@ -571,6 +1037,35 @@ mainEl.addEventListener('click', async (e) => {
   if (action === 'restart-quiz') {
     const matched = filterQuestions(store.getActiveQuestions(), store.progress, state.homeFilters);
     startQuizFromFiltered(matched, state.homeFilters.limit);
+    return;
+  }
+
+  if (action === 'malformed-reveal') {
+    if (state.session && !state.session.finished) {
+      state.session.cardState.revealed = true;
+      render();
+    }
+    return;
+  }
+
+  if (action === 'malformed-skip') {
+    if (state.session && !state.session.finished) {
+      advanceQuizCard();
+    }
+    return;
+  }
+
+  if (action === 'malformed-flag-skip') {
+    const id = target.dataset.id;
+    const reason = target.dataset.reason || '題目資料異常（缺選項／配對）';
+    if (id) {
+      store.setQuestionFlag(id, true, reason);
+      showToast('已標記待修並跳過此題', 'ok');
+      runSync({ silent: true });
+    }
+    if (state.session && !state.session.finished) {
+      advanceQuizCard();
+    }
     return;
   }
 
@@ -909,6 +1404,10 @@ mainEl.addEventListener('click', async (e) => {
   // Bank tab actions
   if (action === 'bank-subtab') {
     state.bankState.subtab = target.dataset.val;
+    if (state.bankState.subtab !== 'manage') {
+      state.bankState.selectMode = false;
+      state.bankState.selectedIds.clear();
+    }
     render();
     return;
   }
@@ -916,7 +1415,123 @@ mainEl.addEventListener('click', async (e) => {
   if (action === 'bank-status-filter') {
     state.bankState.statusFilter = target.dataset.val || 'active';
     state.bankState.subject = 'all';
+    state.bankState.malformedOnly = false;
+    state.bankState.selectedIds.clear();
     render();
+    return;
+  }
+
+  if (action === 'toggle-bank-malformed') {
+    state.bankState.malformedOnly = !state.bankState.malformedOnly;
+    state.bankState.selectedIds.clear();
+    render();
+    return;
+  }
+
+  if (action === 'toggle-bank-select-mode') {
+    state.bankState.selectMode = !state.bankState.selectMode;
+    if (!state.bankState.selectMode) {
+      state.bankState.selectedIds.clear();
+    }
+    render();
+    return;
+  }
+
+  if (action === 'toggle-bank-select-item') {
+    const id = target.dataset.id;
+    if (!id) return;
+    if (state.bankState.selectedIds.has(id)) state.bankState.selectedIds.delete(id);
+    else state.bankState.selectedIds.add(id);
+    render();
+    return;
+  }
+
+  if (action === 'bank-select-all-filtered') {
+    const { filtered } = getBankFilteredQuestions(store, state.bankState);
+    filtered.forEach((q) => state.bankState.selectedIds.add(q.id));
+    showToast(`已全選目前篩選共 ${filtered.length} 題`, 'ok');
+    render();
+    return;
+  }
+
+  if (action === 'bank-clear-selection') {
+    state.bankState.selectedIds.clear();
+    render();
+    return;
+  }
+
+  if (action === 'bank-archive-scope') {
+    const { filtered, activeScopeLabel } = getBankFilteredQuestions(store, state.bankState);
+    await executeBatchArchiveWithConfirm({
+      questions: filtered,
+      scopeLabel: activeScopeLabel,
+      onDone: () => {
+        state.bankState.selectedIds.clear();
+      }
+    });
+    return;
+  }
+
+  if (action === 'bank-restore-scope') {
+    const { filtered, activeScopeLabel } = getBankFilteredQuestions(store, state.bankState);
+    await executeBatchRestore({
+      questions: filtered,
+      scopeLabel: activeScopeLabel,
+      onDone: () => {
+        state.bankState.selectedIds.clear();
+      }
+    });
+    return;
+  }
+
+  if (action === 'bank-delete-scope') {
+    const { filtered, activeScopeLabel } = getBankFilteredQuestions(store, state.bankState);
+    await executeBatchDeleteWithConfirm({
+      questions: filtered,
+      scopeLabel: activeScopeLabel,
+      onDone: () => {
+        state.bankState.selectedIds.clear();
+      }
+    });
+    return;
+  }
+
+  if (action === 'bank-batch-archive') {
+    const { basePool } = getBankFilteredQuestions(store, state.bankState);
+    const chosen = basePool.filter((q) => state.bankState.selectedIds.has(q.id));
+    await executeBatchArchiveWithConfirm({
+      questions: chosen,
+      onDone: () => {
+        state.bankState.selectedIds.clear();
+        state.bankState.selectMode = false;
+      }
+    });
+    return;
+  }
+
+  if (action === 'bank-batch-restore') {
+    const { basePool } = getBankFilteredQuestions(store, state.bankState);
+    const chosen = basePool.filter((q) => state.bankState.selectedIds.has(q.id));
+    await executeBatchRestore({
+      questions: chosen,
+      onDone: () => {
+        state.bankState.selectedIds.clear();
+        state.bankState.selectMode = false;
+      }
+    });
+    return;
+  }
+
+  if (action === 'bank-batch-delete') {
+    const { basePool } = getBankFilteredQuestions(store, state.bankState);
+    const chosen = basePool.filter((q) => state.bankState.selectedIds.has(q.id));
+    await executeBatchDeleteWithConfirm({
+      questions: chosen,
+      onDone: () => {
+        state.bankState.selectedIds.clear();
+        state.bankState.selectMode = false;
+      }
+    });
     return;
   }
 
@@ -1057,11 +1672,16 @@ mainEl.addEventListener('click', async (e) => {
 
   if (action === 'delete-question') {
     const id = target.dataset.id;
-    if (!confirm(`確定要永久刪除題目 ${id} 嗎？`)) return;
-    store.deleteQuestion(id);
-    showToast('已刪除題目', 'ok');
-    render();
-    runSync({ silent: true });
+    const q = store.getQuestionAny(id);
+    if (!q) return;
+    await executeBatchDeleteWithConfirm({
+      questions: [q],
+      scopeLabel: `${q.subject}（${q.id}）`,
+      onDone: () => {
+        state.bankState.expandedIds.delete(id);
+        state.bankState.selectedIds.delete(id);
+      }
+    });
     return;
   }
 
@@ -1091,7 +1711,11 @@ mainEl.addEventListener('click', async (e) => {
   }
 
   if (action === 'reset-mastered-filtered') {
-    const n = store.resetMastered({ subjectFull: state.bankState.subject });
+    const subj = state.bankState.subject || 'all';
+    const opts = subj.startsWith('group:')
+      ? { subjectGroup: subj.slice(6) }
+      : { subjectFull: subj };
+    const n = store.resetMastered(opts);
     showToast(n > 0 ? `已將 ${n} 題已掌握題目重新加入待刷清單` : '目前沒有已掌握題目', 'ok');
     render();
     return;
@@ -1191,6 +1815,40 @@ mainEl.addEventListener('click', async (e) => {
     const n = store.resetMastered();
     showToast(n > 0 ? `已重設 ${n} 題已掌握題目` : '目前沒有已掌握題目', 'ok');
     render();
+    return;
+  }
+
+  if (action === 'purge-tombstones') {
+    const counts = store.getTombstoneCounts();
+    const hasGas = Boolean(store.settings.gasUrl && store.settings.gasUrl.trim());
+    const ok = await openConfirmDialog({
+      badge: '工作表瘦身',
+      title: '清除已刪墓碑列',
+      summaryHtml: `<div class="confirm-summary-head">本機目前有 <strong>${counts.questions}</strong> 筆已刪題目墓碑、<strong>${counts.progress}</strong> 筆已刪進度墓碑${hasGas ? '（將一併清除 Google Sheets 雲端墓碑列）' : '（目前為本機模式，僅清理本機墓碑）'}</div>`,
+      description: '清除後將實體移除工作表與本機中標記 deleted = true 的紀錄。若還有離線筆電或平板尚未同步，請務必先完成各裝置同步再執行，以免舊裝置把已刪題目推回雲端。',
+      note: '🛡 此操作只會移除試算表已刪墓碑列，絕對不會刪除任何 Google Drive 圖片原檔。',
+      danger: true,
+      requireCheckbox: true,
+      checkboxLabel: '我已確認所有常用裝置皆已同步完成，可以安全清除已刪墓碑列',
+      confirmLabel: '確認清除墓碑列'
+    });
+    if (!ok) return;
+
+    try {
+      showToast('正在清除已刪墓碑列…');
+      const res = await purgeTombstonesWithGas(store);
+      if (res.localOnly) {
+        showToast(`已清除本機墓碑：題目 ${res.purgedQuestions} 筆、進度 ${res.purgedProgress} 筆`, 'ok');
+      } else {
+        showToast(
+          `雲端瘦身完成！已清除試算表題目 ${res.purgedQuestions} 列、進度 ${res.purgedProgress} 列`,
+          'ok'
+        );
+      }
+      render();
+    } catch (err) {
+      showToast(err.message || '清除墓碑列失敗', 'err');
+    }
     return;
   }
 
@@ -1300,29 +1958,119 @@ mainEl.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     handleUploadedJsonFile(file);
+    return;
+  }
+
+  if (e.target.id === 'drive-image-upload-input') {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length > 0) {
+      handleBatchDriveImageUpload(files);
+    }
+    return;
+  }
+
+  if (e.target.id === 'bank-attach-image-input') {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) {
+      handleSingleQuestionImageUpload(file);
+    } else {
+      state.bankState.attachingQuestionId = '';
+    }
   }
 });
 
-// Drag & Drop JSON file support
+// Drag & Drop JSON file + Drive image support
 mainEl.addEventListener('dragover', (e) => {
-  const dz = e.target.closest('#json-dropzone');
+  const dz = e.target.closest('#json-dropzone, #drive-image-dropzone');
   if (dz) {
     e.preventDefault();
     dz.classList.add('dragover');
   }
 });
 mainEl.addEventListener('dragleave', (e) => {
-  const dz = e.target.closest('#json-dropzone');
+  const dz = e.target.closest('#json-dropzone, #drive-image-dropzone');
   if (dz) dz.classList.remove('dragover');
 });
 mainEl.addEventListener('drop', (e) => {
-  const dz = e.target.closest('#json-dropzone');
-  if (!dz) return;
-  e.preventDefault();
-  dz.classList.remove('dragover');
-  const file = e.dataTransfer?.files?.[0];
-  if (file) handleUploadedJsonFile(file);
+  const jsonDz = e.target.closest('#json-dropzone');
+  if (jsonDz) {
+    e.preventDefault();
+    jsonDz.classList.remove('dragover');
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleUploadedJsonFile(file);
+    return;
+  }
+  const imgDz = e.target.closest('#drive-image-dropzone');
+  if (imgDz) {
+    e.preventDefault();
+    imgDz.classList.remove('dragover');
+    const files = Array.from(e.dataTransfer?.files || []).filter((f) => String(f.type || '').startsWith('image/'));
+    if (files.length > 0) handleBatchDriveImageUpload(files);
+  }
 });
+
+async function handleBatchDriveImageUpload(files) {
+  if (state.bankState.uploadingImages) return;
+  state.bankState.driveUploadOpen = true;
+  state.bankState.uploadingImages = true;
+  let successCount = 0;
+
+  try {
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      state.bankState.uploadStatusText = `正在壓縮並上傳（${i + 1} / ${files.length}）：${file.name}`;
+      render();
+      const compressed = await compressImageFileForUpload(file);
+      const res = await uploadImageToGas(store, compressed);
+      state.bankState.uploadedImages.unshift({
+        url: res.url,
+        fallbackUrl: res.fallbackUrl || '',
+        name: file.name || res.name || '圖片',
+        sizeKB: Math.max(1, Math.round(compressed.sizeBytes / 1024))
+      });
+      successCount += 1;
+    }
+    if (successCount > 0) {
+      showToast(`已成功上傳 ${successCount} 張圖片至 Google Drive`, 'ok');
+    }
+  } catch (err) {
+    showToast(`上傳失敗：${err.message}`, 'err');
+  } finally {
+    state.bankState.uploadingImages = false;
+    state.bankState.uploadStatusText = '';
+    render();
+  }
+}
+
+async function handleSingleQuestionImageUpload(file) {
+  const id = state.bankState.attachingQuestionId;
+  const target = state.bankState.attachingTarget === 'explanation' ? 'explanation' : 'stem';
+  if (!id) return;
+
+  const label = target === 'explanation' ? '解析圖片' : '題幹圖片';
+  render();
+  showToast(`正在壓縮並上傳${label}至 Google Drive…`);
+
+  try {
+    const compressed = await compressImageFileForUpload(file);
+    const res = await uploadImageToGas(store, compressed);
+    const caption = prompt('圖片說明（選填，直接按確定可留空）：', '') || '';
+    const saveRes = store.addQuestionImage(id, target, { url: res.url, caption: caption.trim() });
+    if (saveRes.ok) {
+      showToast(`已上傳並綁定${label}！`, 'ok');
+      runSync({ silent: true });
+    } else {
+      showToast(saveRes.error || '綁定失敗', 'err');
+    }
+  } catch (err) {
+    showToast(`上傳失敗：${err.message}`, 'err');
+  } finally {
+    state.bankState.attachingQuestionId = '';
+    render();
+  }
+}
 
 function handleUploadedJsonFile(file) {
   const reader = new FileReader();
@@ -1348,6 +2096,18 @@ function handleUploadedJsonFile(file) {
 
 // Keyboard Shortcuts for Desktop / Tablet External Keyboard
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && confirmModalEl && !confirmModalEl.classList.contains('hidden')) {
+    e.preventDefault();
+    closeConfirmDialog(false);
+    return;
+  }
+
+  if (e.key === 'Escape' && lightboxEl && !lightboxEl.classList.contains('hidden')) {
+    e.preventDefault();
+    closeLightbox();
+    return;
+  }
+
   if (state.tab !== 'quiz' || !state.session || state.session.finished) return;
 
   if (e.key === 'Escape') {

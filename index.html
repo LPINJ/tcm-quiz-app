@@ -82,6 +82,44 @@
 
     <!-- Toast Region -->
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <!-- Minimal Image Lightbox -->
+    <div id="image-lightbox" class="lightbox-backdrop hidden" role="dialog" aria-modal="true" aria-label="圖片放大檢視">
+      <div class="lightbox-dialog">
+        <div class="lightbox-header">
+          <span id="lightbox-title" class="lightbox-title">圖片檢視</span>
+          <button id="lightbox-close-btn" class="btn-icon" type="button" aria-label="關閉圖片預覽">✕</button>
+        </div>
+        <div class="lightbox-body">
+          <img id="lightbox-img" class="lightbox-img" alt="題目原圖放大檢視" referrerpolicy="no-referrer" />
+        </div>
+        <div id="lightbox-caption" class="lightbox-caption hidden"></div>
+      </div>
+    </div>
+
+    <!-- Global Custom Confirmation Modal (replaces native confirm for archive/delete/purge) -->
+    <div id="confirm-modal" class="confirm-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+      <div class="confirm-dialog" id="confirm-dialog-card">
+        <div class="confirm-header">
+          <div class="confirm-title-wrap">
+            <span id="confirm-modal-badge" class="confirm-badge">確認操作</span>
+            <h3 id="confirm-modal-title" class="confirm-title">確認</h3>
+          </div>
+          <button id="confirm-modal-close" class="btn-icon" type="button" aria-label="關閉視窗">✕</button>
+        </div>
+        <div id="confirm-modal-summary" class="confirm-summary-card"></div>
+        <p id="confirm-modal-desc" class="confirm-desc"></p>
+        <div id="confirm-modal-note" class="confirm-note hidden"></div>
+        <label id="confirm-modal-check-wrap" class="confirm-check-row hidden">
+          <input id="confirm-modal-checkbox" type="checkbox" />
+          <span id="confirm-modal-check-label"></span>
+        </label>
+        <div class="confirm-actions">
+          <button id="confirm-modal-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button id="confirm-modal-ok" class="btn btn-primary" type="button">確認</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="./js/app.js"></script>
